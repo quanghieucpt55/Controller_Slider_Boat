@@ -30,5 +30,6 @@ void ModbusRTU_UartPutArray(uint8_t * frame, uint32_t len);
  * Hàm này sẽ tự động xử lý cả RX và TX interrupt
  */
 void ModbusRTU_UartIsrHandle(void);
+void ModbusRTU_Uart2IsrHandle(void);
 
 #endif /* _MODBUS_RTU_INTERFACE_H_ */

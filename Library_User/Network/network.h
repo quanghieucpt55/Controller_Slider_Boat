@@ -14,11 +14,31 @@
 #define INTERFACE_GPRS 1 // đang chạy kết nối GPS
 #define INTERFACE_NULL 0 // đang không kết nối
 
-#define SERVER_NAME "battery.dgt-iot.com.vn"
+/* 1 = Dùng broker MQTT free EMQX để test kết nối 4G; đặt về 0 để dùng lại server gốc DGT-IoT */
+#define USE_EMQX_TEST_BROKER 0
 
-#ifdef SERVER_24
-    #define SERVER_PORT 19030
-    #define SERVER_PORT_SERCURITY 19031
+#if USE_EMQX_TEST_BROKER
+    #define SERVER_NAME "broker.emqx.io"
+    #define SERVER_PORT 1883
+    #define SERVER_PORT_SERCURITY 8883
+    #define SIM_SERVER_HOST SERVER_NAME
+#else
+    #define SERVER_NAME "battery.dgt-iot.com.vn"
+    #define SERVER_IP_TEST "118.70.186.130"
+
+    /* 1 = Tạm thời thử kết nối TCP trực tiếp bằng IP; đặt về 0 để khôi phục tên miền SERVER_NAME */
+    #define SIM_USE_DIRECT_IP_TEST 0
+
+    #if SIM_USE_DIRECT_IP_TEST
+        #define SIM_SERVER_HOST SERVER_IP_TEST
+    #else
+        #define SIM_SERVER_HOST SERVER_NAME
+    #endif
+
+    #ifdef SERVER_24
+        #define SERVER_PORT 19030
+        #define SERVER_PORT_SERCURITY 19031
+    #endif
 #endif
 
 typedef struct network_config_t network_config_t;

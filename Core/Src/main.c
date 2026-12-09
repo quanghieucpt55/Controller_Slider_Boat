@@ -112,8 +112,7 @@ void debug_print(const char* message)
 
 /*
  * Ngay sau reset chân còn Hi-Z → driver relay dễ tạch.
- * Kéo Ctr_Out + EN về OUTPUT LOW trước mọi delay/init dài.
- * (Giả định active-high: LOW = nhả relay)
+ * Kéo Ctr_Out LOW; EN_POS/EN_NEG active-LOW → OFF = HIGH.
  */
 static void Early_RelaySafeInit(void)
 {
@@ -126,12 +125,12 @@ static void Early_RelaySafeInit(void)
 	GPIOE->PUPDR &= ~0x3FF0u;
 	GPIOE->BSRR = (0x7Cu << 16);
 
-	/* PC10, PC11, PC13 = output PP, write 0 */
+	/* PC10/PC11 EN OFF=HIGH; PC13 Ctr_Out1 OFF=LOW */
 	GPIOC->MODER = (GPIOC->MODER & ~((3u << 20) | (3u << 22) | (3u << 26)))
 	             |  ((1u << 20) | (1u << 22) | (1u << 26));
 	GPIOC->OTYPER &= ~((1u << 10) | (1u << 11) | (1u << 13));
 	GPIOC->PUPDR &= ~((3u << 20) | (3u << 22) | (3u << 26));
-	GPIOC->BSRR = (((1u << 10) | (1u << 11) | (1u << 13)) << 16);
+	GPIOC->BSRR = (1u << 10) | (1u << 11) | ((1u << 13) << 16);
 }
 
 /* USER CODE END 0 */
@@ -183,19 +182,34 @@ int main(void)
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
   debug_print("\r\n[BOOT] after I2C1\r\n");
+#if IMD_TASK_ENABLE
   if (hi2c1.Instance != NULL && hi2c1.State == HAL_I2C_STATE_READY) {
     IMD_Init(&hi2c1); /* ADS1115 PB8/PB9 — bỏ qua nếu không có HW */
   }
+#endif
   // Khởi tạo Modbus RTU Slave
   ModbusRTU_UartInit();
   ModbusSlaveComp_Init();
   ClockTimer_Init();
+#if !BOARD_BRINGUP_SKIP_BLOCKING
   ExRom_Init();
   Flash_Init();
   RealTime_Init();
   BoatEventLog_Init();
   Network_Init();
   Sim_Init();
+#else
+  debug_print("[BOOT] skip ExRom/Flash/RTC (bring-up)\r\n");
+#if BOARD_ENABLE_SIM_4G
+  /* ExRom_Init nhẹ để Network_Init đọc APN/config; thiếu EEPROM vẫn dùng default */
+  ExRom_Init();
+  Network_Init();
+  Sim_Init();
+  debug_print("[BOOT] SIM/4G enabled (debug)\r\n");
+#else
+  debug_print("[BOOT] skip Sim (bring-up)\r\n");
+#endif
+#endif
   /* CAN1 PD0/PD1: BMS ; CAN2 PB5/PB6: Driver
    * HAL_CAN_Start cần bus recessive — thiếu/hỏng transceiver sẽ timeout.
    * Không Error_Handler để vẫn boot (LED/Modbus) khi đang bring-up HW. */
@@ -242,16 +256,21 @@ int main(void)
 #ifndef DISABLE_WDT
 	Wdt_Reset();
 #endif
+    /* Modbus ưu tiên đầu vòng — tránh timeout khi task khác chậm */
+    ModbusSlaveComp_Run();
 	// Parse GPS
 #ifdef GNSS_UART_HANDLE
     GNSS_UART_DMA_Task();
     BoatGPS_Task();
 #endif
     ClockTimer_Run();
+#if !BOARD_BRINGUP_SKIP_BLOCKING
     Realtime_Run();
-    Sim_Work();
-    Network_Supervision();
+#endif
+#if IMD_TASK_ENABLE
     IMD_Task();
+    ModbusSlaveComp_Run();
+#endif
     VCU_StateTask();
 #if BOARD_HOLD_CTR_OUT_OFF
     /* Ép 6 Ctr_Out OFF sau VCU — test CAN/RS485 không kéo relay */
@@ -263,8 +282,15 @@ int main(void)
     HAL_GPIO_WritePin(CTR_OUT_6_GPIO_Port, CTR_OUT_6_Pin, GPIO_PIN_RESET);
 #endif
     led_process();
+#if !BOARD_BRINGUP_SKIP_BLOCKING
     SystemUpdate_Run();
     BoatEventUpdate();
+    Sim_Work();
+    Network_Supervision();
+#elif BOARD_ENABLE_SIM_4G
+    Sim_Work();
+    Network_Supervision();
+#endif
     ModbusSlaveComp_Run();
 
     /* Heartbeat ~2Hz: STATUS_LED PB1 (không dùng Toggle — tránh bị IMD/relay đè) */
@@ -730,8 +756,9 @@ static void MX_GPIO_Init(void)
   /* PB0 free, PB1 = STATUS_LED */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0|STATUS_LED_Pin|GPIO_PIN_2, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin Output Level — SD_CS/SD_RST + PWR_KEY */
-  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10|PWR_KEY_Pin, GPIO_PIN_RESET);
+  /*Configure GPIO pin Output Level — SD_CS/SD_RST LOW; PD15=SIM_PWR_EN HIGH (AP64352) */
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(PWR_KEY_GPIO_Port, PWR_KEY_Pin, GPIO_PIN_SET);
 
   /* Ctr_Out_2..6: PE6 PE5 PE4 PE3 PE2 — tất cả OUTPUT (không để PE5 input) */
   GPIO_InitStruct.Pin = GPIO_PIN_2|GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6;
@@ -746,8 +773,9 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
-  /* Ctr_Out_1=PC13, IMD EN_POS=PC10, EN_NEG=PC11; giữ PC4/PC5 nếu còn dùng */
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10|GPIO_PIN_11|GPIO_PIN_13, GPIO_PIN_RESET);
+  /* Ctr_Out_1=PC13 LOW; IMD EN_POS/EN_NEG PC10/PC11 active-LOW → OFF=HIGH */
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10|GPIO_PIN_11, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
   GPIO_InitStruct.Pin = GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_10|GPIO_PIN_11|GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;

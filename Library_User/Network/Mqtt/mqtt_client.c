@@ -201,17 +201,20 @@ void Client_SubTopic_Boat(Client * c)
 
 
 // trạng thái kết nối của Boat để giữ nhịp truyền ,kiểm soát kết nối
-void Client_Ping_Boat(Client * c)
+bool Client_Ping_Boat(Client * c)
 {
     uint8_t * frameDataNetwork=buf_Cache;
     uint32_t lenFrame = Boat_Frame_Ping_Complete(frameDataNetwork, 350);
     if (lenFrame == 0)
-        return;
+        return false;
     *(c->len_buf_resp) = Mqtt_Encode_Publish(c->buf_resp, c->size_buf_resp,
                         (uint8_t *)HEADER_TOPIC_BOAT_LOG,
                         frameDataNetwork, lenFrame,
                         RETAIN_TOPIC_BOAT_LOG, Qos_TOPIC_BOAT_LOG, ID_DEVICE);
+    if (*(c->len_buf_resp) == 0)
+        return false;
     c->ipstack->mqttwrite(c->buf_resp,*(c->len_buf_resp));
+    return true;
 }
 
 // dữ liệu phản hồi từ boat khi cấu hình từ server

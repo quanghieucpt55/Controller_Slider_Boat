@@ -1,3 +1,4 @@
+#include "main.h"
 #include "global.h"
 #include "sim.h"
 #include "jikong_can.h"
@@ -196,19 +197,28 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
 
     memset(buf, 0x00, SCHARGE_FRAME_SIZE);
 
-    if (!ValidTime(&currentTime))
-        return 0;
+    realtime_t frameTime = currentTime;
+    if (!ValidTime(&frameTime)) {
+        /* Khi bring-up tắt DS1302 hoặc pin RTC hết -> dùng thời gian fallback hợp lệ để vẫn gửi được gói Ping MQTT */
+        uint32_t up_s    = HAL_GetTick() / 1000u;
+        frameTime.year   = 26u;
+        frameTime.month  = 12u;
+        frameTime.day    = 9u;
+        frameTime.hour   = (uint8_t)((up_s / 3600u) % 24u);
+        frameTime.minute = (uint8_t)((up_s / 60u) % 60u);
+        frameTime.sec    = (uint8_t)(up_s % 60u);
+    }
 
     const bool gps_ok = (gpsData.state == 3u);
     const bool driver_alive = Can_Slider_IsAlive(1000u);
 
     /* ---- 0–12: RTC + FW + ID ---- */
-    put_u8(buf,  0, currentTime.sec);
-    put_u8(buf,  1, currentTime.minute);
-    put_u8(buf,  2, currentTime.hour);
-    put_u8(buf,  3, currentTime.day);
-    put_u8(buf,  4, currentTime.month);
-    put_u8(buf,  5, currentTime.year);
+    put_u8(buf,  0, frameTime.sec);
+    put_u8(buf,  1, frameTime.minute);
+    put_u8(buf,  2, frameTime.hour);
+    put_u8(buf,  3, frameTime.day);
+    put_u8(buf,  4, frameTime.month);
+    put_u8(buf,  5, frameTime.year);
     put_u8(buf,  6, VERSION_NUMBER_0);
     put_u8(buf,  7, VERSION_NUMBER_1);
     put_u8(buf,  8, VERSION_NUMBER_2);
@@ -223,12 +233,12 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
     if (gps_ok) {
         put_u8(buf, 14, (gpsData.latitude  >= 0) ? 1u : 0u); /* N=1, S=0 */
         put_u8(buf, 15, (gpsData.longitude >= 0) ? 1u : 0u); /* E=1, W=0 */
-        put_u8(buf, 16, currentTime.sec);
-        put_u8(buf, 17, currentTime.minute);
-        put_u8(buf, 18, currentTime.hour);
-        put_u8(buf, 19, currentTime.day);
-        put_u8(buf, 20, currentTime.month);
-        put_u8(buf, 21, currentTime.year);
+        put_u8(buf, 16, frameTime.sec);
+        put_u8(buf, 17, frameTime.minute);
+        put_u8(buf, 18, frameTime.hour);
+        put_u8(buf, 19, frameTime.day);
+        put_u8(buf, 20, frameTime.month);
+        put_u8(buf, 21, frameTime.year);
         put_u32(buf, 22, encode_gps_degmin(gpsData.latitude));
         put_u32(buf, 26, encode_gps_degmin(gpsData.longitude));
         put_u32(buf, 30, (uint32_t)gpsData.sog);  /* km/h × 100 */
@@ -237,12 +247,12 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
     } else {
         put_u8(buf, 14, 1u);
         put_u8(buf, 15, 1u);
-        put_u8(buf, 16, currentTime.sec);
-        put_u8(buf, 17, currentTime.minute);
-        put_u8(buf, 18, currentTime.hour);
-        put_u8(buf, 19, currentTime.day);
-        put_u8(buf, 20, currentTime.month);
-        put_u8(buf, 21, currentTime.year);
+        put_u8(buf, 16, frameTime.sec);
+        put_u8(buf, 17, frameTime.minute);
+        put_u8(buf, 18, frameTime.hour);
+        put_u8(buf, 19, frameTime.day);
+        put_u8(buf, 20, frameTime.month);
+        put_u8(buf, 21, frameTime.year);
         put_u32(buf, 22, 0u);
         put_u32(buf, 26, 0u);
         put_u32(buf, 30, 0u);

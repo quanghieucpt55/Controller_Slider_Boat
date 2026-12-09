@@ -40,8 +40,8 @@ extern "C" {
 extern SPI_HandleTypeDef hspi2;
 extern CAN_HandleTypeDef hcan1; /* BMS: PD0=RX, PD1=TX */
 extern CAN_HandleTypeDef hcan2; /* Driver: PB5=RX, PB6=TX */
-extern UART_HandleTypeDef huart1; /* RS485 YPC (test): PA9=TX, PA10=RX */
-extern UART_HandleTypeDef huart2; /* USART2 PD5/PD6 — tạm không dùng YPC */
+extern UART_HandleTypeDef huart1; /* PA9/PA10 — không dùng Modbus YPC */
+extern UART_HandleTypeDef huart2; /* RS485 YPC Modbus: PD5=TX, PD6=RX */
 extern UART_HandleTypeDef huart6; /* SIM: PC6/PC7 */
 extern UART_HandleTypeDef huart3; /* GPS: PB10/PB11 */
 extern I2C_HandleTypeDef hi2c1;   /* IMD ADS1115: PB8=SCL, PB9=SDA */
@@ -86,8 +86,11 @@ extern void debug_print(const char* message);
 #define GPS_Tx_GPIO_Port GPIOB
 #define GPS_Rx_Pin GPIO_PIN_11
 #define GPS_Rx_GPIO_Port GPIOB
+/* PD15 = EN AP64352 (active-HIGH) → 3V9_BAT_SIM. Module EC800M PWRKEY đã kéo GND trên PCB. */
 #define PWR_KEY_Pin GPIO_PIN_15
 #define PWR_KEY_GPIO_Port GPIOD
+#define SIM_PWR_EN_Pin PWR_KEY_Pin
+#define SIM_PWR_EN_GPIO_Port PWR_KEY_GPIO_Port
 /* EEPROM 24C04 — net SCL_DS1307 / SDA_DS1307 (schematic) */
 #define SOFT_I2C_SCL_Pin GPIO_PIN_9
 #define SOFT_I2C_SCL_GPIO_Port GPIOC
@@ -139,9 +142,24 @@ extern void debug_print(const char* message);
 #define RELAY_NEG_Pin GPIO_PIN_11
 #define RELAY_NEG_GPIO_Port GPIOC
 
-/* Board đang bring-up: EN_POS/EN_NEG bị X trên schematic — không đóng relay đo */
+/* Mạch mới: EN_POS/EN_NEG = PC10/PC11 active-LOW — bật drive để đo Riso */
 #ifndef IMD_DRIVE_EN_RELAYS
-#define IMD_DRIVE_EN_RELAYS 0
+#define IMD_DRIVE_EN_RELAYS 1
+#endif
+#ifndef IMD_EN_ACTIVE_LOW
+#define IMD_EN_ACTIVE_LOW 1
+#endif
+
+/* Bring-up: tắt Flash/EEPROM/RTC/log (tránh treo); IMD bật non-blocking */
+#ifndef BOARD_BRINGUP_SKIP_BLOCKING
+#define BOARD_BRINGUP_SKIP_BLOCKING 1
+#endif
+/* Bật riêng SIM/4G + MQTT khi vẫn đang bring-up phần còn lại */
+#ifndef BOARD_ENABLE_SIM_4G
+#define BOARD_ENABLE_SIM_4G 1
+#endif
+#ifndef IMD_TASK_ENABLE
+#define IMD_TASK_ENABLE 1
 #endif
 
 /* Giữ 6 Ctr_Out OFF (chống VCU/Modbus kéo relay khi test CAN/RS485) */

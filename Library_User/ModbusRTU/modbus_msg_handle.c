@@ -9,6 +9,7 @@
 #include "VCU_State.h"
 #include "boat_log.h"
 #include "imd.h"
+#include "network.h"
 
 static inline uint16_t u16_clamp_u32(uint32_t v)
 {
@@ -40,7 +41,6 @@ static driver_fault_thresholds_t s_driver_thr_pending;
 static uint16_t s_driver_thr_status = DRIVER_THR_STATUS_OK;
 static uint32_t s_driver_thr_status_tick = 0u;
 static uint8_t s_driver_thr_pending_init = 0;
-
 static void Modbus_InitDriverThresholdPending(void)
 {
     if (s_driver_thr_pending_init) {
@@ -64,6 +64,8 @@ static void Modbus_MapHoldingRegs(void)
     holdingReg[ADR_HOLD_DRIVER_ALM_UNDER_VOLT_V] = s_driver_thr_pending.under_voltage_warn_V;
     holdingReg[ADR_HOLD_DRIVER_ALM_OVER_VOLT_V] = s_driver_thr_pending.over_voltage_warn_V;
     holdingReg[ADR_HOLD_DRIVER_THR_SAVE] = 0;
+    holdingReg[ADR_HOLD_IMD_MODE_CMD] = IMD_GetModeActive();
+    holdingReg[ADR_HOLD_IMD_VPACK_DV] = IMD_GetVpackCmd();
 }
 
 static void Modbus_RefreshDriverThresholdStatus(void)
@@ -82,6 +84,7 @@ static void Modbus_HandleDriverThresholdHoldingWrite(uint16_t start, uint16_t qt
 {
     uint8_t save_requested = 0;
     uint16_t status_code = DRIVER_THR_STATUS_OK;
+    uint8_t touched_driver_thr = 0;
 
     Modbus_InitDriverThresholdPending();
 
@@ -91,34 +94,56 @@ static void Modbus_HandleDriverThresholdHoldingWrite(uint16_t start, uint16_t qt
         switch (adr) {
         case ADR_HOLD_DRIVER_TEMP_HIGH_C:
             s_driver_thr_pending.controller_temp_high_C = holdingReg[adr];
+            touched_driver_thr = 1u;
             break;
         case ADR_HOLD_MOTOR_TEMP_HIGH_C:
             s_driver_thr_pending.motor_temp_high_C = holdingReg[adr];
+            touched_driver_thr = 1u;
             break;
         case ADR_HOLD_DRIVER_UNDER_VOLT_V:
             s_driver_thr_pending.under_voltage_V = holdingReg[adr];
+            touched_driver_thr = 1u;
             break;
         case ADR_HOLD_DRIVER_OVER_VOLT_V:
             s_driver_thr_pending.over_voltage_V = holdingReg[adr];
+            touched_driver_thr = 1u;
             break;
         case ADR_HOLD_DRIVER_ALM_TEMP_HIGH_C:
             s_driver_thr_pending.controller_temp_warn_C = holdingReg[adr];
+            touched_driver_thr = 1u;
             break;
         case ADR_HOLD_DRIVER_ALM_MOTOR_TEMP_C:
             s_driver_thr_pending.motor_temp_warn_C = holdingReg[adr];
+            touched_driver_thr = 1u;
             break;
         case ADR_HOLD_DRIVER_ALM_UNDER_VOLT_V:
             s_driver_thr_pending.under_voltage_warn_V = holdingReg[adr];
+            touched_driver_thr = 1u;
             break;
         case ADR_HOLD_DRIVER_ALM_OVER_VOLT_V:
             s_driver_thr_pending.over_voltage_warn_V = holdingReg[adr];
+            touched_driver_thr = 1u;
             break;
         case ADR_HOLD_DRIVER_THR_SAVE:
             save_requested = (holdingReg[adr] != 0u) ? 1u : 0u;
+            touched_driver_thr = 1u;
+            break;
+        case ADR_HOLD_IMD_MODE_CMD:
+            IMD_SetModeCmd(holdingReg[adr]);
+            break;
+        case ADR_HOLD_IMD_EN_ACTIVE_HIGH:
+            IMD_SetEnActiveHigh(holdingReg[adr]);
+            break;
+        case ADR_HOLD_IMD_VPACK_DV:
+            IMD_SetVpackCmd(holdingReg[adr]);
             break;
         default:
             break;
         }
+    }
+
+    if (!touched_driver_thr) {
+        return;
     }
 
     if (!DriverFaultConfig_Validate(&s_driver_thr_pending, &status_code)) {
@@ -158,6 +183,28 @@ static void Modbus_MapInputRegs(void)
     Modbus_RefreshDriverThresholdStatus();
 
     inputReg[ADR_INPUT_SIGNAL_QUALITY] = (uint16_t)Sim_SignalQuanlityPercent();
+
+    /* Debug 4G/SIM — luôn cập nhật (kể cả khi SIM chưa enable vẫn đọc được 0 + FW_ID) */
+    inputReg[ADR_INPUT_SIM_STATUS]        = (uint16_t)simStatus;
+    inputReg[ADR_INPUT_SIM_COUNT]         = (uint16_t)simCount;
+    inputReg[ADR_INPUT_SIM_STEP]          = (uint16_t)simStep;
+    inputReg[ADR_INPUT_SIM_SIGNAL]        = (uint16_t)Sim_SignalQuanlityPercent();
+    inputReg[ADR_INPUT_SIM_RETRY]         = (uint16_t)simRetryCount;
+    inputReg[ADR_INPUT_SIM_IFACE]         = (uint16_t)Network_GetCurrentInterface();
+    inputReg[ADR_INPUT_SIM_MQTT_OK]       = IsSimConnectedServer() ? 1u : 0u;
+    inputReg[ADR_INPUT_SIM_FW_ID]         = 0x3424u; /* Server gốc battery.dgt-iot.com.vn:19030 + fix RTC fallback */
+    inputReg[ADR_INPUT_SIM_TCP_ERR]       = Sim_GetDebugTcpError();
+    inputReg[ADR_INPUT_SIM_TCP_WAIT_S]    = Sim_GetDebugTcpWaitSec();
+    inputReg[ADR_INPUT_SIM_TCP_RETRY]     = Sim_GetDebugTcpRetryTotal();
+    inputReg[ADR_INPUT_SIM_PDP_STATE]     = Sim_GetDebugPdpState();
+    inputReg[ADR_INPUT_SIM_UART_RX_CNT]   = Sim_GetDebugUartRxCount();
+    inputReg[ADR_INPUT_SIM_LAST_AT_RESP]  = Sim_GetDebugLastAtResp();
+    inputReg[ADR_INPUT_SIM_LAST_ERR_RESP] = Sim_GetDebugLastErrResp();
+    inputReg[ADR_INPUT_SIM_CME_ERR]       = Sim_GetDebugLastCmeError();
+    inputReg[ADR_INPUT_SIM_AT_STR0]       = Sim_GetDebugLastAtWord(0u);
+    inputReg[ADR_INPUT_SIM_AT_STR1]       = Sim_GetDebugLastAtWord(1u);
+    inputReg[ADR_INPUT_SIM_AT_STR2]       = Sim_GetDebugLastAtWord(2u);
+    inputReg[ADR_INPUT_SIM_AT_STR3]       = Sim_GetDebugLastAtWord(3u);
 
     uint16_t bms_status = 0;
     if (bms.almInfo.raw != 0) bms_status = 1;
@@ -222,13 +269,23 @@ static void Modbus_MapInputRegs(void)
     const uint32_t imd_neg_ohm = IMD_GetRisoNegOhm();
     inputReg[ADR_INPUT_IMD_POS_RISO_KOHM] = u16_clamp_u32((imd_pos_ohm + 500u) / 1000u);
     inputReg[ADR_INPUT_IMD_NEG_RISO_KOHM] = u16_clamp_u32((imd_neg_ohm + 500u) / 1000u);
+    inputReg[ADR_INPUT_IMD_POLE_POS_DV]   = IMD_GetPolePosDv();
+    inputReg[ADR_INPUT_IMD_POLE_NEG_DV]   = IMD_GetPoleNegDv();
+    inputReg[ADR_INPUT_IMD_VPACK_DV]      = IMD_GetVpackUsedDv();
+    inputReg[ADR_INPUT_IMD_MV_POS]        = IMD_GetIsoPosMv();
+    inputReg[ADR_INPUT_IMD_MV_NEG]        = IMD_GetIsoNegMv();
+    inputReg[ADR_INPUT_IMD_MV_BASE_POS]   = IMD_GetBasePosMv();
+    inputReg[ADR_INPUT_IMD_MV_BASE_NEG]   = IMD_GetBaseNegMv();
+    inputReg[ADR_INPUT_IMD_POS_KOHM] = u16_clamp_u32((imd_pos_ohm + 500u) / 1000u);
+    inputReg[ADR_INPUT_IMD_NEG_KOHM] = u16_clamp_u32((imd_neg_ohm + 500u) / 1000u);
+    inputReg[ADR_INPUT_IMD_EN_GPIO] = IMD_GetEnGpioRaw();
+    inputReg[ADR_INPUT_IMD_MODE_ACTIVE] = IMD_GetModeActive();
 
-    
     inputReg[ADR_INPUT_DRIVER_ALM_TEMP_HIGH] = ((driver_warning_mask & mask_controller_temp_high) != 0u) ? 1u : 0u;
     inputReg[ADR_INPUT_DRIVER_ALM_MOTOR_TEMP] = ((driver_warning_mask & mask_motor_temp_high) != 0u) ? 1u : 0u;
     inputReg[ADR_INPUT_DRIVER_ALM_UNDER_VOLT] = ((driver_warning_mask & mask_under_voltage_batt) != 0u) ? 1u : 0u;
     inputReg[ADR_INPUT_DRIVER_ALM_OVER_VOLT] = ((driver_warning_mask & mask_over_voltage_batt) != 0u) ? 1u : 0u;
-    inputReg[ADR_INPUT_IMD_MEASURE_WARN] = IMD_IsMeasureFault() ? 1u : 0u;
+    inputReg[ADR_INPUT_IMD_MEASURE_WARN] = IMD_GetDiagFlags();
 
     inputReg[ADR_INPUT_DRIVER_VOLT]    = u16_from_float_scale(can_slider.slider_2.battery_voltage, 10.0f);
     inputReg[ADR_INPUT_DRIVER_CURRENT] = u16_from_float_s16_scale(can_slider.slider_2.dc_current, 10.0f);

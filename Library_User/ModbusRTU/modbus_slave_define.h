@@ -47,8 +47,19 @@
 #define ADR_INPUT_BMS_ALM_COMM_FAULT     83    // 3x83, Lỗi truyền thông (bit 28-29)
 
 #define ADR_INPUT_GPS_ACTIVE             86   // bit, 1 = GPS active/fix, 0 = chưa active (3x84)
-#define ADR_INPUT_IMD_POS_RISO_KOHM      87   // u16, Riso POS (kOhm)
-#define ADR_INPUT_IMD_NEG_RISO_KOHM      88   // u16, Riso NEG (kOhm)
+#define ADR_INPUT_IMD_POS_RISO_KOHM      87   // u16, Riso POS (kOhm), 65535 = hở
+#define ADR_INPUT_IMD_NEG_RISO_KOHM      88   // u16, Riso NEG (kOhm), 65535 = hở
+#define ADR_INPUT_IMD_POLE_POS_DV        89   // V1 điện áp POS-GND_ANL (0.1V)
+#define ADR_INPUT_IMD_POLE_NEG_DV        90   // V2 |NEG-GND_ANL| (0.1V)
+#define ADR_INPUT_IMD_VPACK_DV           91   // Vpack dùng tính (0.1V), 0 = chưa có
+#define ADR_INPUT_IMD_MV_POS             92   // ADS AIN0 khi EN_POS (mV)
+#define ADR_INPUT_IMD_MV_NEG             93   // ADS AIN1 khi EN_NEG (mV)
+#define ADR_INPUT_IMD_MV_BASE_POS        94   // ADS AIN0 khi EN OFF (mV)
+#define ADR_INPUT_IMD_MV_BASE_NEG        95   // ADS AIN1 khi EN OFF (mV)
+#define ADR_INPUT_IMD_POS_KOHM           125  // u16, Riso POS (kOhm)
+#define ADR_INPUT_IMD_NEG_KOHM           126  // u16, Riso NEG (kOhm)
+#define ADR_INPUT_IMD_EN_GPIO            127  // bit0=PC10 bit1=PC11
+#define ADR_INPUT_IMD_MODE_ACTIVE        128  // mode đang active
 
 // Nhóm Driver / động cơ
 #define ADR_INPUT_DRIVER_VOLT            102   // u16, điện áp driver (3x102)
@@ -82,6 +93,27 @@
 #define ADR_INPUT_GPS_SOG                135   // u16, tốc độ km/h*100 (3x135)
 #define ADR_INPUT_GPS_COG                136   // u16, hướng độ*100 (3x136)
 
+/* Debug 4G/SIM — FC04 Start 140, Qty 20 (140..159) */
+#define ADR_INPUT_SIM_STATUS             140   // u16, e_sim_status
+#define ADR_INPUT_SIM_COUNT              141   // u16, e_sim_work (phase)
+#define ADR_INPUT_SIM_STEP               142   // u16, bước trong phase
+#define ADR_INPUT_SIM_SIGNAL             143   // u16, % sóng (cùng nguồn ô 0)
+#define ADR_INPUT_SIM_RETRY              144   // u16, số lần retry bước hiện tại
+#define ADR_INPUT_SIM_IFACE              145   // u16, Network_GetCurrentInterface
+#define ADR_INPUT_SIM_MQTT_OK            146   // u16, 1 = MQTT đang giao tiếp
+#define ADR_INPUT_SIM_FW_ID              147   // u16, 0x3421 = build test IP trực tiếp + QIOPEN 150s
+#define ADR_INPUT_SIM_TCP_ERR            148   // u16, mã lỗi TCP từ AT+QIGETERROR (giữ nguyên không tự reset)
+#define ADR_INPUT_SIM_TCP_WAIT_S         149   // u16, thời gian đang chờ kết nối TCP QIOPEN (giây, 0..150)
+#define ADR_INPUT_SIM_TCP_RETRY          150   // u16, tổng số lần retry TCP tích lũy (không tự reset)
+#define ADR_INPUT_SIM_PDP_STATE          151   // u16, trạng thái PDP từ AT+QIACT? (0=Inactive, 1=Active+IP, 2=NoIP, 3=Err)
+#define ADR_INPUT_SIM_UART_RX_CNT        152   // u16, tổng số byte UART6 RX nhận từ module SIM
+#define ADR_INPUT_SIM_LAST_AT_RESP       153   // u16, mã phản hồi AT gần nhất (e_sim_at_resp_t)
+#define ADR_INPUT_SIM_LAST_ERR_RESP      154   // u16, mã phản hồi LỖI AT gần nhất (giữ nguyên không bị OK ghi đè)
+#define ADR_INPUT_SIM_CME_ERR            155   // u16, mã lỗi +CME ERROR gần nhất (giữ nguyên không tự reset)
+#define ADR_INPUT_SIM_AT_STR0            156   // u16, ký tự [0..1] ASCII phản hồi AT quan trọng gần nhất
+#define ADR_INPUT_SIM_AT_STR1            157   // u16, ký tự [2..3] ASCII phản hồi AT quan trọng gần nhất
+#define ADR_INPUT_SIM_AT_STR2            158   // u16, ký tự [4..5] ASCII phản hồi AT quan trọng gần nhất
+#define ADR_INPUT_SIM_AT_STR3            159   // u16, ký tự [6..7] ASCII phản hồi AT quan trọng gần nhất
 
 // =======================  Holding registers (4X) ================== //
 #define ADR_HOLD_DRIVER_TEMP_HIGH_C      150   // 4x150, ngưỡng nhiệt controller cao
@@ -93,7 +125,9 @@
 #define ADR_HOLD_DRIVER_ALM_UNDER_VOLT_V 156   // 4x156, ngưỡng cảnh báo thấp áp
 #define ADR_HOLD_DRIVER_ALM_OVER_VOLT_V  157   // 4x157, ngưỡng cảnh báo quá áp
 #define ADR_HOLD_DRIVER_THR_SAVE         160   // 4x160, ghi 1 để lưu EPROM
-
+#define ADR_HOLD_IMD_MODE_CMD            170   // 0=auto 1=POS 2=NEG 3=OFF
+#define ADR_HOLD_IMD_EN_ACTIVE_HIGH      171   // 0=active-low 1=active-high
+#define ADR_HOLD_IMD_VPACK_DV            172   // Vpack nhập tay (0.1V), 0 = lấy BMS
 // =======================  Coils (0X) ================== //
 // Có thể đọc/ghi 
 #define ADR_COIL_LOGO_AC                 0     // Logo điều hòa  (0x0)

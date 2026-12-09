@@ -49,8 +49,8 @@ void Client_ConnectBroker(Client * c);
 //Hàm publish thông tin sự kiện lỗi, thay đổi trạng thái...
 bool Client_PublishBoat_Event(Client * c);
 
-/* Hàm publish dữ liệu chi tiết */
-void Client_Ping_Boat(Client * c);// ping connect
+/* Hàm publish dữ liệu chi tiết (trả true nếu đã gửi gói MQTT) */
+bool Client_Ping_Boat(Client * c);// ping connect
 
 // Hàm giải mã dữ liệu nhận được
 lwmqtt_err_t Mqtt_DecodePacket(Client * c);
