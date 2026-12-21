@@ -12,9 +12,15 @@
 #include "main.h"
 #include "modbus_slave_base.h"
 #include "modbus_slave_define.h"
+#include "gnss_uart_dma.h"
 #include "gps_rmc.h"
+#include "sd_logger.h"
+#include "sdcard_spi.h"
+#include "sim.h"
 
 gps_data_t gpsData = {0};
+static uint8_t s_eeprom_present = 0u;
+static uint8_t s_gps_rtc_synced = 0u;
 
 #define SIZE_PACKED_EVENT_LOG (sizeof(boat_package_event_log_t)+2)
 #define MAX_ADR_EVENT_LOG (SIZE_PACKED_EVENT_LOG*TOTAL_EVENT_BOAT_LOG+ADR_EXROM_EVENT_LOG)
@@ -27,10 +33,101 @@ Queue_t queueRomAddress; // Queue lưu địa chỉ ROM tương ứng với mỗ
 current_event_data_t current_event_data = {0};
 uint16_t countRomEventLog = 0; // Số lượng item còn lại trong ROM
 
+static uint8_t boat_days_in_month(uint16_t year_full, uint8_t month)
+{
+    static const uint8_t k_days[12] = {31u, 28u, 31u, 30u, 31u, 30u, 31u, 31u, 30u, 31u, 30u, 31u};
+    if ((month < 1u) || (month > 12u)) {
+        return 30u;
+    }
+    if (month == 2u) {
+        bool leap = ((year_full % 4u) == 0u) && (((year_full % 100u) != 0u) || ((year_full % 400u) == 0u));
+        return leap ? 29u : 28u;
+    }
+    return k_days[month - 1u];
+}
+
+static bool boat_try_get_gps_vn_time(realtime_t *out)
+{
+    gnss_diag_info_t diag;
+    GNSS_GetDiagInfo(&diag);
+
+    if (!diag.utc_date_valid || !diag.utc_time_valid ||
+        (diag.utc_year < 2024u) || (diag.utc_year > 2099u) ||
+        (diag.utc_month < 1u) || (diag.utc_month > 12u) ||
+        (diag.utc_day < 1u) || (diag.utc_day > 31u) ||
+        (diag.utc_hour >= 24u) || (diag.utc_minute >= 60u) || (diag.utc_second >= 60u)) {
+        return false;
+    }
+
+    uint16_t y = diag.utc_year;
+    uint8_t  m = (uint8_t)diag.utc_month;
+    uint8_t  d = (uint8_t)diag.utc_day;
+    uint8_t  h = (uint8_t)(diag.utc_hour + 7u); /* Giờ Việt Nam = UTC + 7 */
+
+    if (h >= 24u) {
+        h = (uint8_t)(h - 24u);
+        d++;
+        if (d > boat_days_in_month(y, m)) {
+            d = 1u;
+            m++;
+            if (m > 12u) {
+                m = 1u;
+                y++;
+            }
+        }
+    }
+
+    out->year   = (uint8_t)(y % 100u);
+    out->month  = m;
+    out->day    = d;
+    out->hour   = h;
+    out->minute = (uint8_t)diag.utc_minute;
+    out->sec    = (uint8_t)diag.utc_second;
+    return (ValidTime(out) != 0u);
+}
+
+bool Boat_GetEffectiveTime(realtime_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+
+    if (ValidTime(&currentTime)) {
+        *out = currentTime;
+        return true;
+    }
+
+    realtime_t gps_vn;
+    if (boat_try_get_gps_vn_time(&gps_vn)) {
+        currentTime = gps_vn;
+        if (!s_gps_rtc_synced) {
+            s_gps_rtc_synced = 1u;
+            Realtime_Update(&gps_vn);
+        }
+        *out = gps_vn;
+        return true;
+    }
+
+    uint32_t up_sec = HAL_GetTick() / 1000u;
+    out->year   = 26u;
+    out->month  = 1u;
+    out->day    = (uint8_t)(1u + ((up_sec / 86400u) % 28u));
+    out->hour   = (uint8_t)((up_sec / 3600u) % 24u);
+    out->minute = (uint8_t)((up_sec / 60u) % 60u);
+    out->sec    = (uint8_t)(up_sec % 60u);
+    return false;
+}
+
 void BoatEventLog_Init(void)
 {
     q_init(&queueEventLog,sizeof(boat_event_log_t),SIZE_QUEUE,FIFO,1);
     q_init(&queueRomAddress,sizeof(uint16_t),SIZE_QUEUE,FIFO,1);
+
+    s_eeprom_present = EEPROM24C_Polling();
+    if (!s_eeprom_present) {
+        return;
+    }
+
     // tìm địa chỉ rom hiện tại
     uint16_t currentAdr=ADR_EVENT_LOG_BASE;
     for(uint8_t i=0;i<TOTAL_EVENT_BOAT_LOG;i++)
@@ -43,14 +140,6 @@ void BoatEventLog_Init(void)
                 id_rom_event_log=item.id;
                 adrCurrentRom_EventLog=currentAdr;
             }
-            else
-            {
-
-            }
-        }
-        else
-        {
-
         }
         currentAdr+=SIZE_PACKED_EVENT_LOG;// cộng 2 do cuối mỗi dữ liệu có thêm byte cs
     }
@@ -61,53 +150,68 @@ uint32_t BoatEventLog_GetCurrentPos(void)
     return (adrCurrentRom_EventLog-ADR_EVENT_LOG_BASE)/SIZE_PACKED_EVENT_LOG;
 }
 
+bool BoatEventLog_PushFromOffline(const boat_event_log_t *ev)
+{
+    if ((ev == NULL) || q_isFull(&queueEventLog)) {
+        return false;
+    }
+    boat_event_log_t copy = *ev;
+    return (q_push(&queueEventLog, &copy) != 0u);
+}
+
 void BoatEventLog_Write(e_event_log_t event,uint32_t event_data)
 {
-    if(!ValidTime(&currentTime))
-    {
-    //đọc thời gian có lỗi thì thoát luôn
-    return;
-    }
+    realtime_t ts;
+    bool has_real_date = Boat_GetEffectiveTime(&ts);
+
     id_rom_event_log++;
-    // khởi tạo dữ liệu
     boat_package_event_log_t item;
-    memcpy(item.log.date_time,&currentTime,6);
-    item.log.event=event;
-    item.log.event_data=event_data;
-    // tịnh tiến địa chỉ
-    adrCurrentRom_EventLog+=SIZE_PACKED_EVENT_LOG;
-    if(adrCurrentRom_EventLog>=MAX_ADR_EVENT_LOG)// quá đia chỉ ->
-    {
-    adrCurrentRom_EventLog=ADR_EVENT_LOG_BASE;
+    item.id = id_rom_event_log;
+    memcpy(item.log.date_time, &ts, 6u);
+    item.log.event      = event;
+    item.log.event_data = event_data;
+
+    /* 1. Luôn ghi tức thời dòng sự kiện rõ nghĩa vào EVENTS.CSV trên thẻ SD */
+    SDLogger_EnqueueCsvEvent(event, event_data, &ts, has_real_date);
+
+    /* 2. Đẩy sự kiện lên MQTT (hoặc lưu đệm offline EVT_Q.BIN trên thẻ SD nếu đang mất mạng 4G) */
+    if (IsSimConnectedServer() && !q_isFull(&queueEventLog)) {
+        q_push(&queueEventLog, &item.log);
+    } else if (SDCard_IsReadyForFs() || SDCard_IsBusy()) {
+        (void)SDLogger_EnqueueOfflineMqttEvent(&item.log);
+    } else {
+        /* Dự phòng khi không cắm thẻ SD: vẫn đẩy vào queue RAM + EEPROM */
+        q_push(&queueEventLog, &item.log);
+        if (s_eeprom_present) {
+            adrCurrentRom_EventLog += SIZE_PACKED_EVENT_LOG;
+            if (adrCurrentRom_EventLog >= MAX_ADR_EVENT_LOG) {
+                adrCurrentRom_EventLog = ADR_EVENT_LOG_BASE;
+            }
+            ExRom_SaveParam_WithCRC16(adrCurrentRom_EventLog, (uint8_t *)&item, sizeof(item));
+        }
     }
-    q_push(&queueEventLog,&item.log);
-    ExRom_SaveParam_WithCRC16(adrCurrentRom_EventLog,(uint8_t *)&item,sizeof(item));
 }
 
 void BoatGPS_Task(void)
 {
-    gnss_data_t fix;
-    if (!gps_rmc_pop(&fix)) return;
+    gnss_diag_info_t diag;
+    GNSS_GetDiagInfo(&diag);
 
-    int32_t lat = (int32_t)fix.latitude;
-    int32_t lon = (int32_t)fix.longitude;
-    if (fix.northSouth == 'S') lat = -lat;
-    if (fix.eastWest  == 'W') lon = -lon;
+    gpsData.state = diag.legacy_state;
+    if (diag.status == (uint16_t)GPS_STATUS_FIXED) {
+        gpsData.latitude  = diag.lat_deg_1e7;
+        gpsData.longitude = diag.lon_deg_1e7;
+        gpsData.sog       = diag.speed_kmh_x100;
+        gpsData.cog       = diag.course_deg_x100;
+    } else {
+        /* Mất định vị hoặc quá 5s mất truyền thông: xóa ngay tọa độ và vận tốc cũ */
+        gpsData.latitude  = 0;
+        gpsData.longitude = 0;
+        gpsData.sog       = 0u;
+        gpsData.cog       = 0u;
+    }
 
-    gpsData.latitude  = lat;
-    gpsData.longitude = lon;
-
-    // Boat payload:
-    // - sog: km/h * 100 (u16)
-    // - cog: deg  * 100 (u16)
-    uint32_t sog_x100 = fix.speed; // fix.speed = km/h*100
-    uint32_t cog_x100 = fix.cog;   // fix.cog   = deg*100
-    if (sog_x100 > 0xFFFFu) sog_x100 = 0xFFFFu;
-    if (cog_x100 > 0xFFFFu) cog_x100 = 0xFFFFu;
-    gpsData.sog = (uint16_t)sog_x100;
-    gpsData.cog = (uint16_t)cog_x100;
-
-    gpsData.state = fix.state;
+    gps_rmc_clear_new();
 }
 
 // kiểm tra dữ liệu bộ nhớ queue

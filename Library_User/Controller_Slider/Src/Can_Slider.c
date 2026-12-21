@@ -16,8 +16,8 @@ Can_Slider_VCU_t can_slider_vcu;
 
 void Can_Slider_Init(CAN_HandleTypeDef *hcan) {
 	CAN_FilterTypeDef FilterCan;
-	/* CAN2 dùng filter bank >= SlaveStartFilterBank (14) */
-	FilterCan.FilterBank = 14;
+	/* CAN1 dùng filter bank < SlaveStartFilterBank (14) */
+	FilterCan.FilterBank = 0;
     FilterCan.FilterMode = CAN_FILTERMODE_IDLIST;
     FilterCan.FilterScale = CAN_FILTERSCALE_32BIT;
     FilterCan.FilterIdHigh = (CAN_SLIDER_1_ID << 5);
@@ -36,25 +36,11 @@ void Can_Slider_Init(CAN_HandleTypeDef *hcan) {
 }
 
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
-	/* Driver chỉ trên CAN2 (PB5/PB6) */
-	if (hcan->Instance != CAN2) {
+	/* Driver trên CAN1 (PD0/PD1) */
+	if (hcan->Instance != CAN1) {
 		return;
 	}
 	if (HAL_CAN_GetRxFifoFillLevel(hcan, CAN_RX_FIFO0) > 0) {
-		/* TODO tạm thời: bỏ qua KSI OFF zero frame để test hiển thị CAN trên LCD
-		const bool ksi_on =
-				(HAL_GPIO_ReadPin(KSI_GPIO_Port, KSI_Pin) == GPIO_PIN_SET) ? false : true;
-		if (!ksi_on) {
-			while (HAL_CAN_GetRxFifoFillLevel(hcan, CAN_RX_FIFO0) > 0) {
-				CAN_RxHeaderTypeDef hdr_drop;
-				uint8_t d_drop[8];
-				(void)HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &hdr_drop, d_drop);
-			}
-			memset(&can_slider, 0, sizeof(can_slider));
-			return;
-		}
-		*/
-
 		CAN_RxHeaderTypeDef hdr;
 		uint8_t d[8];
 		HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &hdr, d);
@@ -67,10 +53,7 @@ void Can_Slider_Process(Can_Slider_t *can_slider, CAN_RxHeaderTypeDef *hdr_ptr, 
 
 	switch (hdr_ptr->StdId) {
 		case CAN_SLIDER_1_ID:
-		{
-			uint8_t err;
-			err = Can_Slider_1_Process(&can_slider->slider_1, hdr_ptr, d);
-		}
+			(void)Can_Slider_1_Process(&can_slider->slider_1, hdr_ptr, d);
 			break;
 		case CAN_SLIDER_2_ID:
 			Can_Slider_2_Process(&can_slider->slider_2, hdr_ptr, d);
@@ -154,7 +137,7 @@ void Can_Vcu_Send_Slider(CAN_HandleTypeDef *hcan) {
 	hdr.IDE = CAN_ID_STD;
 	hdr.RTR = CAN_RTR_DATA;
 	hdr.DLC = 3;
-	HAL_StatusTypeDef status = HAL_CAN_AddTxMessage(hcan, &hdr, (uint8_t*)&can_slider_vcu, &txMailbox);
+	(void)HAL_CAN_AddTxMessage(hcan, &hdr, (uint8_t*)&can_slider_vcu, &txMailbox);
 }
 
 bool Can_Slider_IsAlive(uint32_t timeout_ms) {

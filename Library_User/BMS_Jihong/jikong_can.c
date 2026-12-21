@@ -67,7 +67,8 @@ void BMS_Jikong_Service(void)
 
 void BMS_Jikong_Init(CAN_HandleTypeDef *hcan) {
 	CAN_FilterTypeDef FilterCan;
-	FilterCan.FilterBank = 0;
+	/* CAN2 dùng filter bank >= SlaveStartFilterBank (14) */
+	FilterCan.FilterBank = 14;
     FilterCan.FilterMode = CAN_FILTERMODE_IDMASK;
     FilterCan.FilterScale = CAN_FILTERSCALE_32BIT;
 	FilterCan.FilterIdHigh = 0x0000;
@@ -83,8 +84,8 @@ void BMS_Jikong_Init(CAN_HandleTypeDef *hcan) {
 }
 
 void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *hcan) {
-	/* BMS/YPC chỉ trên CAN1 (PD0/PD1) */
-	if (hcan->Instance != CAN1) {
+	/* BMS trên CAN2 (PB5/PB6) */
+	if (hcan->Instance != CAN2) {
 		return;
 	}
 	if (HAL_CAN_GetRxFifoFillLevel(hcan, CAN_RX_FIFO1) > 0) {

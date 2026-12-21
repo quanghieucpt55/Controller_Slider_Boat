@@ -28,7 +28,7 @@
 #define CYCLE_SEND netConfig.cycle_send_slow // gửi dữ liệu chậm khi thuyền không di chuyển
 #define CYCLE_SEND_FAST netConfig.cycle_send_fast // gửi dữ liệu nhanh khi thuyền chạy
 
-e_sim_work simCount=COUNT_SIM_PWON;
+uint8_t simCount=COUNT_SIM_PWON;
 e_sim_status simStatus; // trạng thái sim
 e_sim_messageType_t msgType;
 
@@ -81,20 +81,7 @@ static uint8_t simConvQiactActiveValidIp    = 0u;
 static uint8_t simConvQiactActiveNoIp       = 0u;
 static uint8_t simConvQiopenUrcFail         = 0u;
 
-/* Biến debug Modbus FC04 — KHÔNG tự xóa về 0 trước khi người dùng đọc */
-static volatile uint16_t simUartRxTotalBytes = 0u;
-static uint16_t simTcpErrorCode              = 0u; /* Reg 148: mã lỗi từ AT+QIGETERROR */
-static uint16_t simTcpWaitSec                = 0u; /* Reg 149: thời gian chờ QIOPEN (giây) */
-static uint16_t simTcpRetryTotal             = 0u; /* Reg 150: tổng số lần retry TCP */
-static uint16_t simPdpState                  = (uint16_t)SIM_PDP_STATE_INACTIVE; /* Reg 151 */
-static uint16_t simLastAtResp                = (uint16_t)SIM_AT_RESP_NONE;       /* Reg 153 */
-static uint16_t simLastErrResp               = (uint16_t)SIM_AT_RESP_NONE;       /* Reg 154 */
-static uint16_t simLastCmeError              = 0u;                               /* Reg 155 */
-static char     simLastAtStr[8]              = {0, 0, 0, 0, 0, 0, 0, 0};         /* Reg 156..159 */
-
 static void Sim_PollAtResponses(void);
-static void Sim_SaveAtStr(const char *s);
-static void Sim_RecordTimeout(const char *tag);
 
 
 #define BUFFER_UART_SIZE 800
@@ -304,7 +291,7 @@ void Sim1CountTo(int count)
 void NextStep(void)
 {
 	simStep++;
-    for (int i=0;i<1000;i++);
+	for (volatile int i=0;i<1000;i++) {}
 	simTimeOut=0;
 }
 void NextCmdStep(void)
@@ -351,27 +338,6 @@ void Sim1_CountToStepTo(e_sim_work newCount,int newStep)
 	simCount=newCount;
     simStepTick=HAL_GetTick();
     Sim_ResetConversation();
-}
-
-static void Sim_SaveAtStr(const char *s)
-{
-    uint8_t idx = 0u;
-    while ((s[idx] != '\0') && (idx < 8u))
-    {
-        simLastAtStr[idx] = s[idx];
-        idx++;
-    }
-    while (idx < 8u)
-    {
-        simLastAtStr[idx++] = '\0';
-    }
-}
-
-static void Sim_RecordTimeout(const char *tag)
-{
-    simLastAtResp  = (uint16_t)SIM_AT_RESP_TIMEOUT;
-    simLastErrResp = (uint16_t)SIM_AT_RESP_TIMEOUT;
-    Sim_SaveAtStr(tag);
 }
 
 static int32_t Sim_ParseLeadingInt(const char *p, uint8_t *found)
@@ -532,89 +498,42 @@ static void Sim_PollAtResponses(void)
         /* Phân loại chính xác theo toàn bộ dòng phản hồi */
         if (strcmp(start, "OK") == 0)
         {
-            simConvSawOk  = 1u;
-            simLastAtResp = (uint16_t)SIM_AT_RESP_OK;
-            if (simLastAtStr[0] == '\0')
-            {
-                Sim_SaveAtStr("OK");
-            }
+            simConvSawOk = 1u;
         }
         else if ((strcmp(start, "CONNECT FAIL") == 0) ||
                  (strncmp(start, "CONNECT FAIL ", 13) == 0))
         {
             simConvSawConnectFail = 1u;
-            simLastAtResp         = (uint16_t)SIM_AT_RESP_CONNECT_FAIL;
-            simLastErrResp        = (uint16_t)SIM_AT_RESP_CONNECT_FAIL;
-            Sim_SaveAtStr("CONNFAIL");
         }
         else if ((strcmp(start, "CONNECT") == 0) ||
                  (strcmp(start, "CONNECT OK") == 0) ||
                  ((strncmp(start, "CONNECT ", 8) == 0) && (strncmp(start + 8, "FAIL", 4) != 0)))
         {
             simConvSawConnect = 1u;
-            simLastAtResp     = (uint16_t)SIM_AT_RESP_CONNECT;
-            Sim_SaveAtStr("CONNECT");
         }
         else if (strcmp(start, "ERROR") == 0)
         {
             simConvSawError = 1u;
-            simLastAtResp   = (uint16_t)SIM_AT_RESP_ERROR;
-            simLastErrResp  = (uint16_t)SIM_AT_RESP_ERROR;
-            Sim_SaveAtStr("ERROR");
         }
         else if (strncmp(start, "+CME ERROR", 10) == 0)
         {
             simConvSawCmeError = 1u;
-            simLastAtResp      = (uint16_t)SIM_AT_RESP_CME_ERROR;
-            simLastErrResp     = (uint16_t)SIM_AT_RESP_CME_ERROR;
-            const char *colon  = strchr(start, ':');
-            if (colon != NULL)
-            {
-                uint8_t has_code = 0u;
-                int32_t cme = Sim_ParseLeadingInt(colon + 1, &has_code);
-                if (has_code)
-                {
-                    simLastCmeError = (uint16_t)cme;
-                }
-            }
-            Sim_SaveAtStr(start);
         }
         else if ((strcmp(start, "CLOSED") == 0) ||
                  (strncmp(start, "+QIURC: \"closed\"", 16) == 0))
         {
             simConvSawClosed = 1u;
-            simLastAtResp    = (uint16_t)SIM_AT_RESP_CLOSED;
-            simLastErrResp   = (uint16_t)SIM_AT_RESP_CLOSED;
-            Sim_SaveAtStr("CLOSED");
         }
         else if (strcmp(start, "NO CARRIER") == 0)
         {
             simConvSawNoCarrier = 1u;
-            simLastAtResp       = (uint16_t)SIM_AT_RESP_NO_CARRIER;
-            simLastErrResp      = (uint16_t)SIM_AT_RESP_NO_CARRIER;
-            Sim_SaveAtStr("NOCARIER");
-        }
-        else if (strncmp(start, "+QIGETERROR:", 12) == 0)
-        {
-            uint8_t has_err = 0u;
-            int32_t qerr = Sim_ParseLeadingInt(start + 12, &has_err);
-            simLastAtResp = (uint16_t)SIM_AT_RESP_QIGETERROR;
-            if (has_err && (qerr > 0))
-            {
-                simTcpErrorCode = (uint16_t)qerr;
-            }
-            const char *desc = start + 12;
-            while ((*desc == ' ') || (*desc == '\t')) desc++;
-            Sim_SaveAtStr(desc);
         }
         else if (strncmp(start, "+QIACT:", 7) == 0)
         {
-            simLastAtResp = (uint16_t)SIM_AT_RESP_QIACT;
             Sim_ParseQiactLine(start);
         }
         else if (strncmp(start, "+QIOPEN:", 8) == 0)
         {
-            simLastAtResp = (uint16_t)SIM_AT_RESP_QIOPEN_URC;
             const char *comma = strchr(start + 8, ',');
             if (comma != NULL)
             {
@@ -622,16 +541,9 @@ static void Sim_PollAtResponses(void)
                 int32_t uerr = Sim_ParseLeadingInt(comma + 1, &has_err);
                 if (has_err && (uerr != 0))
                 {
-                    simTcpErrorCode      = (uint16_t)uerr;
                     simConvQiopenUrcFail = 1u;
-                    simLastErrResp       = (uint16_t)SIM_AT_RESP_QIOPEN_URC;
-                    Sim_SaveAtStr(start);
                 }
             }
-        }
-        else
-        {
-            simLastAtResp = (uint16_t)SIM_AT_RESP_OTHER;
         }
     }
 }
@@ -650,7 +562,6 @@ void Sim_UartIsrHandle(void)
 		huart->Instance->SR;                       /* Read status register */
         uint8_t c = huart->Instance->DR;     /* Read data register */
         unsigned char getchar=c;
-		simUartRxTotalBytes++;
 		gprs_timeNewMsgMqtt=millis();
 		haveDataGprs=1;
 		if (!SIM_HaveCommand)
@@ -1095,12 +1006,8 @@ int Sim_SetUp(void)
             {
                 if (simConvQiactActiveValidIp)
                 {
-                    simPdpState = (uint16_t)SIM_PDP_STATE_ACTIVE_IP_OK;
                     return 2;
                 }
-                simPdpState = simConvQiactActiveNoIp
-                            ? (uint16_t)SIM_PDP_STATE_ACTIVE_NO_IP
-                            : (uint16_t)SIM_PDP_STATE_INACTIVE;
                 NextStep();
             }
             else if (simConvSawError || simConvSawCmeError || ((HAL_GetTick() - simStepTick) >= 5000u))
@@ -1120,17 +1027,9 @@ int Sim_SetUp(void)
                 simPdpActivating=0u;
                 NextStep();
             }
-            else if (simConvSawError || simConvSawCmeError)
+            else if (simConvSawError || simConvSawCmeError || ((HAL_GetTick() - simStepTick) >= SIM_QIACT_TIMEOUT_MS))
             {
                 simPdpActivating=0u;
-                simPdpState = (uint16_t)SIM_PDP_STATE_ERROR;
-                Stepto(12);
-            }
-            else if ((HAL_GetTick() - simStepTick) >= SIM_QIACT_TIMEOUT_MS)
-            {
-                simPdpActivating=0u;
-                simPdpState = (uint16_t)SIM_PDP_STATE_ERROR;
-                Sim_RecordTimeout("QIACT150");
                 Stepto(12);
             }
             break;
@@ -1144,17 +1043,12 @@ int Sim_SetUp(void)
             {
                 if (simConvQiactActiveValidIp)
                 {
-                    simPdpState = (uint16_t)SIM_PDP_STATE_ACTIVE_IP_OK;
                     return 2;
                 }
-                simPdpState = simConvQiactActiveNoIp
-                            ? (uint16_t)SIM_PDP_STATE_ACTIVE_NO_IP
-                            : (uint16_t)SIM_PDP_STATE_INACTIVE;
                 Stepto(14);
             }
             else if (simConvSawError || simConvSawCmeError || ((HAL_GetTick() - simStepTick) >= 5000u))
             {
-                simPdpState = (uint16_t)SIM_PDP_STATE_ERROR;
                 Stepto(12);
             }
             break;
@@ -1210,26 +1104,20 @@ int Sim_ConnectServer(void)				// 4
             {
                 if (simConvQiactActiveValidIp)
                 {
-                    simPdpState = (uint16_t)SIM_PDP_STATE_ACTIVE_IP_OK;
                     Stepto(2);
                 }
                 else
                 {
-                    simPdpState = simConvQiactActiveNoIp
-                                ? (uint16_t)SIM_PDP_STATE_ACTIVE_NO_IP
-                                : (uint16_t)SIM_PDP_STATE_INACTIVE;
                     Sim1_CountToStepTo(COUNT_SIM_SETUP, 6);
                     return 0;
                 }
             }
             else if (simConvSawError || simConvSawCmeError)
             {
-                simPdpState = (uint16_t)SIM_PDP_STATE_ERROR;
                 Stepto(4);
             }
             else if ((HAL_GetTick() - simStepTick) >= 5000u)
             {
-                Sim_RecordTimeout("QIACT?TO");
                 Sim1_CountToStepTo(COUNT_SIM_SETUP, 6);
                 return 0;
             }
@@ -1237,17 +1125,16 @@ int Sim_ConnectServer(void)				// 4
 
         case 2:
         {
-            /* Bước 2: Mở kết nối TCP Transparent Mode (<access_mode>=2) tới SIM_SERVER_HOST:SERVER_PORT */
+            /* Bước 2: Mở kết nối TCP Transparent Mode (<access_mode>=2) tới SERVER_NAME:SERVER_PORT */
             char strConnection[100];
             memset(strConnection, 0, sizeof(strConnection));
             snprintf(strConnection, sizeof(strConnection),
                      "AT+QIOPEN=1,0,\"TCP\",\"%s\",%d,0,2\r\n",
-                     SIM_SERVER_HOST, (int)SERVER_PORT);
+                     SERVER_NAME, (int)SERVER_PORT);
             simQiopenPending   = 0u;
             GPRS_Ask(strConnection); /* chuyển simStep -> 3 */
             simQiopenPending   = 1u;
             simQiopenStartTick = HAL_GetTick();
-            simTcpWaitSec      = 0u;
         }
         break;
 
@@ -1255,8 +1142,6 @@ int Sim_ConnectServer(void)				// 4
         {
             /* Bước 3: Chờ phản hồi QIOPEN non-blocking tối đa 150 giây (không gửi thêm lệnh AT) */
             uint32_t elapsed_ms = HAL_GetTick() - simQiopenStartTick;
-            uint32_t elapsed_s  = elapsed_ms / 1000u;
-            simTcpWaitSec       = (elapsed_s > 150u) ? 150u : (uint16_t)elapsed_s;
 
             if (simConvSawConnect)
             {
@@ -1272,24 +1157,12 @@ int Sim_ConnectServer(void)				// 4
                      simConvSawConnectFail ||
                      simConvSawClosed ||
                      simConvSawNoCarrier ||
-                     simConvQiopenUrcFail)
+                     simConvQiopenUrcFail ||
+                     (elapsed_ms >= SIM_QIOPEN_TIMEOUT_MS))
             {
-                /* QIOPEN báo lỗi -> gửi ngay AT+QIGETERROR trước khi cleanup hoặc retry */
                 simQiopenPending   = 0u;
                 simTransparentMode = 0u;
-                simTcpRetryTotal++;
                 simConnectFailStreak++;
-                Stepto(4);
-            }
-            else if (elapsed_ms >= SIM_QIOPEN_TIMEOUT_MS)
-            {
-                /* Quá 150s chưa có phản hồi */
-                simQiopenPending   = 0u;
-                simTransparentMode = 0u;
-                simTcpWaitSec      = 150u;
-                simTcpRetryTotal++;
-                simConnectFailStreak++;
-                Sim_RecordTimeout("TO150S");
                 Stepto(4);
             }
         }
@@ -1406,7 +1279,6 @@ int Sim_Disconnect(void)
         case 8:
             if (simConvSawOk || simConvSawError || simConvSawCmeError || ((HAL_GetTick() - simStepTick) >= SIM_QIDEACT_TIMEOUT_MS))
             {
-                simPdpState = (uint16_t)SIM_PDP_STATE_INACTIVE;
                 NextStep();
             }
             break;
@@ -1666,58 +1538,6 @@ void Sim1_CheckConnectServer(void)
             timeOutConnectServer=0;
         }
     }
-}
-
-/* ==================== Getters phục vụ Modbus FC04 Debug ==================== */
-uint16_t Sim_GetDebugTcpError(void)
-{
-    return simTcpErrorCode;
-}
-
-uint16_t Sim_GetDebugTcpWaitSec(void)
-{
-    return simTcpWaitSec;
-}
-
-uint16_t Sim_GetDebugTcpRetryTotal(void)
-{
-    return simTcpRetryTotal;
-}
-
-uint16_t Sim_GetDebugPdpState(void)
-{
-    return simPdpState;
-}
-
-uint16_t Sim_GetDebugUartRxCount(void)
-{
-    return simUartRxTotalBytes;
-}
-
-uint16_t Sim_GetDebugLastAtResp(void)
-{
-    return simLastAtResp;
-}
-
-uint16_t Sim_GetDebugLastErrResp(void)
-{
-    return simLastErrResp;
-}
-
-uint16_t Sim_GetDebugLastCmeError(void)
-{
-    return simLastCmeError;
-}
-
-uint16_t Sim_GetDebugLastAtWord(uint8_t word_idx)
-{
-    if (word_idx >= 4u)
-    {
-        return 0u;
-    }
-    uint8_t hi = (uint8_t)simLastAtStr[word_idx * 2u];
-    uint8_t lo = (uint8_t)simLastAtStr[(word_idx * 2u) + 1u];
-    return (uint16_t)(((uint16_t)hi << 8) | (uint16_t)lo);
 }
 
 void Sim_SwitchModeSecurity(void)

@@ -1,35 +1,23 @@
 #pragma once
 /**
- * Tích hợp GNSS UART RX DMA CIRCULAR + polling NDTR (HAL).
- * - DMA RX chạy vòng liên tục vào 1 buffer (ring-buffer)
- * - Không dùng UART IDLE interrupt
- * - Main/task: đọc phần byte mới theo NDTR, feed parser và parse RMC
+ * Driver giao tiếp GPS Quectel L70 trên USART3 (PB10/PB11) + DMA1_Stream1 Circular + PE15 (GPS_RST):
+ * - Nhận dữ liệu liên tục bằng DMA Circular không blocking
+ * - Tự động xử lý và khôi phục lỗi phần cứng UART (ORE, FE, NE, PE) mà không dừng DMA
  */
 
 #include "stm32f4xx_hal.h"
+#include "gps_types.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/**
- * @brief Gắn UART GNSS và start RX DMA (circular).
- * Tự gọi gps_rmc_init() để reset parser.
- */
 HAL_StatusTypeDef GNSS_UART_DMA_Start(UART_HandleTypeDef *huart);
-
-/** @brief Dừng DMA RX UART GNSS (nếu đang chạy). */
 HAL_StatusTypeDef GNSS_UART_DMA_Stop(void);
-
-/**
- * @brief Gọi trong main/task để lấy byte mới + parse các câu đã gom.
- */
-void GNSS_UART_DMA_Task(void);
-
-/** @brief Lấy UART GNSS hiện tại (NULL nếu chưa start). */
-UART_HandleTypeDef *GNSS_UART_DMA_GetHandle(void);
+void              GNSS_UART_DMA_Task(void);
+void              GNSS_UART_DMA_IrqHandler(UART_HandleTypeDef *huart);
+void              GNSS_GetDiagInfo(gnss_diag_info_t *out);
 
 #ifdef __cplusplus
 }
 #endif
-

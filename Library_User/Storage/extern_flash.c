@@ -13,7 +13,6 @@ flash_firmware_info_t flashFirmInfo;
 static SPI_HandleTypeDef hspi_flash_soft;
 
 #define BUFFER_READ 256
-#define TEST_BUF_SIZE 256
 
 uint8_t flash_buf_read[BUFFER_READ];
 uint8_t flash_buf_sector[SPIF_SECTOR_SIZE];
@@ -55,11 +54,6 @@ uint8_t Flash_WritePageAndCheck(uint32_t page,uint8_t * buf,uint32_t len,uint32_
 	return 0;
 }
 
-
-void Flash_TestReadWrite(void)
-{
-	SPIF_ReadPage(&spif,0, (uint8_t *)&flashFirmInfo, sizeof(flashFirmInfo), 0);
-}
 
 // ======================= Utils ============================= //
 uint16_t Flash_CalculatorCRC(uint8_t * frame,uint32_t frame_size)

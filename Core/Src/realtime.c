@@ -16,7 +16,6 @@ int32_t _lastTimeGetTime=0;
 void RealTime_Init(void)
 {
     DS1302_Init();
-//    Realtime_UpdateNum(25, 9, 23, 11, 4,30);
 }
 
 uint8_t ValidTime(realtime_t * time)
@@ -29,10 +28,10 @@ uint8_t ValidTime(realtime_t * time)
 	result = result && (time->sec<60);		// giay <60
 	result = result && (time->minute<60);		// phut <60
 	result = result && (time->hour<24);		// gio 
-	result = result && (time->day<=31);		// ngay
-	result = result && (time->month>0);		// ngay
+	result = result && (time->day>0u && time->day<=31u);	// ngay
+	result = result && (time->month>0);		// thang
 	result = result && (time->month<=12);		// thang
-	result = result && (time->year!=0);		// thang
+	result = result && (time->year>=25u && time->year<=60u);	// nam 2025..2060 (loai nam rac cua DS1302 chua cai gio)
 	return result;
 }
 
@@ -53,19 +52,23 @@ void Realtime_Run(void)
     if(millis()-_lastTimeGetTime>=300)
     {
     	_lastTimeGetTime=millis();
-        // read from ds1307
+        // Đọc thời gian từ DS1302; chỉ cập nhật currentTime khi dữ liệu hợp lệ (tránh ghi đè 00:00:00 khi RTC hết pin)
         Time_s time;
+        realtime_t candidate;
         DS1302_GetTime(&time);
 
-        // convert time bcd to in
-        currentTime.year=time.year;
-        currentTime.month=time.month;
-        currentTime.day=time.date;
-        currentTime.hour=time.hour;
-        currentTime.minute=time.min;
-        currentTime.sec=time.sec;
-        currentTime_date=time.day;// thứ
+        candidate.year   = time.year;
+        candidate.month  = time.month;
+        candidate.day    = time.date;
+        candidate.hour   = time.hour;
+        candidate.minute = time.min;
+        candidate.sec    = time.sec;
 
+        if (ValidTime(&candidate))
+        {
+            currentTime      = candidate;
+            currentTime_date = time.day; // thứ
+        }
     }
 }
 

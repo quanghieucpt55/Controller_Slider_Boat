@@ -12,7 +12,6 @@
 #include "system_update.h"
 
 void Flash_Init(void);
-void Flash_TestReadWrite(void);
 
 
 #define PAGE_SYSTEM_CONFIG 12288

@@ -8,8 +8,8 @@
 #define ADR_INPUT_SOLAR_FAULT            10    // u16, lỗi Solar (3x10)
 
 // Nhóm pin / cell
-#define ADR_INPUT_PACK_VOLTAGE           32    // float, điện áp pin (3x32) - 2 thanh ghi
-#define ADR_INPUT_PACK_CURRENT           33    // float, dòng điện pin (3x33) - 2 thanh ghi
+#define ADR_INPUT_PACK_VOLTAGE           32    // u16, điện áp pin (V*10) (3x32)
+#define ADR_INPUT_PACK_CURRENT           33    // s16, dòng điện pin (A*10) (3x33)
 #define ADR_INPUT_PACK_CAPACITY          34    // u16, dung lượng pin (3x34)
 #define ADR_INPUT_CELL_TEMP              35    // u16, nhiệt độ cell (3x35)
 #define ADR_INPUT_MOS_TEMP               36    // u16, nhiệt độ MOS (3x36)
@@ -82,7 +82,7 @@
 #define ADR_INPUT_DRIVER_ALM_MOTOR_TEMP  121   // u16, cảnh báo nhiệt motor cao (3x121)
 #define ADR_INPUT_DRIVER_ALM_UNDER_VOLT  122   // u16, cảnh báo thấp áp (3x122)
 #define ADR_INPUT_DRIVER_ALM_OVER_VOLT   123   // u16, cảnh báo quá áp (3x123)
-#define ADR_INPUT_IMD_MEASURE_WARN       124   // u16, cảnh báo lỗi CAN driver (3x124)
+#define ADR_INPUT_IMD_MEASURE_WARN       124   // u16, cảnh báo lỗi phép đo IMD (0=OK, 1=Lỗi đo) (3x124)
 
 // Nhóm GPS cho HMI (int32 gửi word cao trước)
 #define ADR_INPUT_GPS_STATE              130   // u16, 0=lỗi, 1=có dữ liệu, 2=có giờ, 3=fix hợp lệ (3x130)
@@ -93,27 +93,12 @@
 #define ADR_INPUT_GPS_SOG                135   // u16, tốc độ km/h*100 (3x135)
 #define ADR_INPUT_GPS_COG                136   // u16, hướng độ*100 (3x136)
 
-/* Debug 4G/SIM — FC04 Start 140, Qty 20 (140..159) */
-#define ADR_INPUT_SIM_STATUS             140   // u16, e_sim_status
-#define ADR_INPUT_SIM_COUNT              141   // u16, e_sim_work (phase)
-#define ADR_INPUT_SIM_STEP               142   // u16, bước trong phase
-#define ADR_INPUT_SIM_SIGNAL             143   // u16, % sóng (cùng nguồn ô 0)
-#define ADR_INPUT_SIM_RETRY              144   // u16, số lần retry bước hiện tại
-#define ADR_INPUT_SIM_IFACE              145   // u16, Network_GetCurrentInterface
-#define ADR_INPUT_SIM_MQTT_OK            146   // u16, 1 = MQTT đang giao tiếp
-#define ADR_INPUT_SIM_FW_ID              147   // u16, 0x3421 = build test IP trực tiếp + QIOPEN 150s
-#define ADR_INPUT_SIM_TCP_ERR            148   // u16, mã lỗi TCP từ AT+QIGETERROR (giữ nguyên không tự reset)
-#define ADR_INPUT_SIM_TCP_WAIT_S         149   // u16, thời gian đang chờ kết nối TCP QIOPEN (giây, 0..150)
-#define ADR_INPUT_SIM_TCP_RETRY          150   // u16, tổng số lần retry TCP tích lũy (không tự reset)
-#define ADR_INPUT_SIM_PDP_STATE          151   // u16, trạng thái PDP từ AT+QIACT? (0=Inactive, 1=Active+IP, 2=NoIP, 3=Err)
-#define ADR_INPUT_SIM_UART_RX_CNT        152   // u16, tổng số byte UART6 RX nhận từ module SIM
-#define ADR_INPUT_SIM_LAST_AT_RESP       153   // u16, mã phản hồi AT gần nhất (e_sim_at_resp_t)
-#define ADR_INPUT_SIM_LAST_ERR_RESP      154   // u16, mã phản hồi LỖI AT gần nhất (giữ nguyên không bị OK ghi đè)
-#define ADR_INPUT_SIM_CME_ERR            155   // u16, mã lỗi +CME ERROR gần nhất (giữ nguyên không tự reset)
-#define ADR_INPUT_SIM_AT_STR0            156   // u16, ký tự [0..1] ASCII phản hồi AT quan trọng gần nhất
-#define ADR_INPUT_SIM_AT_STR1            157   // u16, ký tự [2..3] ASCII phản hồi AT quan trọng gần nhất
-#define ADR_INPUT_SIM_AT_STR2            158   // u16, ký tự [4..5] ASCII phản hồi AT quan trọng gần nhất
-#define ADR_INPUT_SIM_AT_STR3            159   // u16, ký tự [6..7] ASCII phản hồi AT quan trọng gần nhất
+/* Trạng thái vận hành gọn nhẹ của các khối truyền thông & lưu trữ (FC04: 140..144) */
+#define ADR_INPUT_SYS_MQTT_OK            140   // u16: 0=Offline, 1=Đã kết nối MQTT Server
+#define ADR_INPUT_SYS_GPS_STATUS         141   // u16: 0=Mất dữ liệu, 1=Chưa Fix, 2=Đã Fix
+#define ADR_INPUT_SYS_SD_STATUS          142   // u16: 0=Chưa cắm thẻ, 1=Đang ghi Log OK, 2=Lỗi thẻ/FS
+#define ADR_INPUT_SYS_SD_CSV_COUNT       143   // u16: Số bản ghi CSV định kỳ đã lưu lên thẻ SD
+#define ADR_INPUT_SYS_SD_OFFLINE_CNT     144   // u16: Số sự kiện offline đang chờ đẩy bù lên MQTT
 
 // =======================  Holding registers (4X) ================== //
 #define ADR_HOLD_DRIVER_TEMP_HIGH_C      150   // 4x150, ngưỡng nhiệt controller cao
@@ -174,9 +159,9 @@
 #define ADR_COIL_DRIVER_MOTOR_TEMP_SENSOR  35    // 0x35, Driver: Lỗi cảm biến nhiệt độ động cơ
 #define ADR_COIL_DRIVER_ACCEL_FAULT        36    // 0x36, Driver: Lỗi chân ga
 #define ADR_COIL_DRIVER_ACCEL_SAFETY_INTERLOCK 37 // 0x37, Driver: Interlock nhả ga
-#define ADR_COIL_DRIVER_ACCELERATE_CHARGE    38    // 0x38, Driver: Tăng tốc khi khởi tạo
-#define ADR_COIL_DRIVER_ACCELERATE_ERROR  39    // 0x39, Driver: Tăng tốc khi sạc
-#define ADR_COIL_DRIVER_ACCELERATE_INIT   40    // 0x40, Driver: Tăng tốc khi lỗi
+#define ADR_COIL_DRIVER_ACCELERATE_CHARGE    38    // 0x38, Driver: Tăng tốc khi sạc
+#define ADR_COIL_DRIVER_ACCELERATE_ERROR  39    // 0x39, Driver: Tăng tốc khi lỗi
+#define ADR_COIL_DRIVER_ACCELERATE_INIT   40    // 0x40, Driver: Tăng tốc khi khởi tạo
 
 // Lỗi IMD
 #define ADR_COIL_IMD_FAULT_BOTH          60   // u16, lỗi IMD kép (0=OK,1=Fault)

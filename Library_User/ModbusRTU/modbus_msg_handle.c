@@ -10,6 +10,9 @@
 #include "boat_log.h"
 #include "imd.h"
 #include "network.h"
+#include "gnss_uart_dma.h"
+#include "sdcard_spi.h"
+#include "sd_logger.h"
 
 static inline uint16_t u16_clamp_u32(uint32_t v)
 {
@@ -184,28 +187,6 @@ static void Modbus_MapInputRegs(void)
 
     inputReg[ADR_INPUT_SIGNAL_QUALITY] = (uint16_t)Sim_SignalQuanlityPercent();
 
-    /* Debug 4G/SIM — luôn cập nhật (kể cả khi SIM chưa enable vẫn đọc được 0 + FW_ID) */
-    inputReg[ADR_INPUT_SIM_STATUS]        = (uint16_t)simStatus;
-    inputReg[ADR_INPUT_SIM_COUNT]         = (uint16_t)simCount;
-    inputReg[ADR_INPUT_SIM_STEP]          = (uint16_t)simStep;
-    inputReg[ADR_INPUT_SIM_SIGNAL]        = (uint16_t)Sim_SignalQuanlityPercent();
-    inputReg[ADR_INPUT_SIM_RETRY]         = (uint16_t)simRetryCount;
-    inputReg[ADR_INPUT_SIM_IFACE]         = (uint16_t)Network_GetCurrentInterface();
-    inputReg[ADR_INPUT_SIM_MQTT_OK]       = IsSimConnectedServer() ? 1u : 0u;
-    inputReg[ADR_INPUT_SIM_FW_ID]         = 0x3424u; /* Server gốc battery.dgt-iot.com.vn:19030 + fix RTC fallback */
-    inputReg[ADR_INPUT_SIM_TCP_ERR]       = Sim_GetDebugTcpError();
-    inputReg[ADR_INPUT_SIM_TCP_WAIT_S]    = Sim_GetDebugTcpWaitSec();
-    inputReg[ADR_INPUT_SIM_TCP_RETRY]     = Sim_GetDebugTcpRetryTotal();
-    inputReg[ADR_INPUT_SIM_PDP_STATE]     = Sim_GetDebugPdpState();
-    inputReg[ADR_INPUT_SIM_UART_RX_CNT]   = Sim_GetDebugUartRxCount();
-    inputReg[ADR_INPUT_SIM_LAST_AT_RESP]  = Sim_GetDebugLastAtResp();
-    inputReg[ADR_INPUT_SIM_LAST_ERR_RESP] = Sim_GetDebugLastErrResp();
-    inputReg[ADR_INPUT_SIM_CME_ERR]       = Sim_GetDebugLastCmeError();
-    inputReg[ADR_INPUT_SIM_AT_STR0]       = Sim_GetDebugLastAtWord(0u);
-    inputReg[ADR_INPUT_SIM_AT_STR1]       = Sim_GetDebugLastAtWord(1u);
-    inputReg[ADR_INPUT_SIM_AT_STR2]       = Sim_GetDebugLastAtWord(2u);
-    inputReg[ADR_INPUT_SIM_AT_STR3]       = Sim_GetDebugLastAtWord(3u);
-
     uint16_t bms_status = 0;
     if (bms.almInfo.raw != 0) bms_status = 1;
     if (vcu_ctx.bms_critical_error && bms.bmsErrInfo.raw != 0) bms_status = 2;
@@ -226,14 +207,16 @@ static void Modbus_MapInputRegs(void)
 
     inputReg[ADR_INPUT_RUNTIME] = u16_clamp_u32(bms.info.runtime_s / 3600u);
 
-    uint16_t ave = 0;
+    uint32_t ave_sum = 0;
+    uint8_t valid_cells = 0;
     for (uint8_t n = 1; n <= 30; n++)
     {
         uint16_t mv = 0;
         if (n <= bms.cellArray.cell_count)
         {
             mv = bms.cellArray.cell_mV[n - 1];
-            ave += mv;
+            ave_sum += mv;
+            valid_cells++;
         }
         inputReg[ADR_INPUT_CELL_VOLT(n)] = mv;
     }
@@ -244,7 +227,7 @@ static void Modbus_MapInputRegs(void)
     inputReg[ADR_INPUT_CELL_MAX_VALUE] = bms.cellVolt.max_cell_mV;
     inputReg[ADR_INPUT_CELL_MIN_VALUE] = bms.cellVolt.min_cell_mV;
     // cell trung bình
-    inputReg[ADR_INPUT_CELL_AVE_VALUE] = ave / 16;
+    inputReg[ADR_INPUT_CELL_AVE_VALUE] = (valid_cells > 0u) ? (uint16_t)(ave_sum / valid_cells) : 0u;
     
     // Cảnh báo BMS - Từng trường riêng lẻ
     inputReg[ADR_INPUT_BMS_ALM_CELL_OVERVOLT] = (uint16_t)bms.almInfo.cell_overvolt;   // Cảnh báo Cell quá áp
@@ -265,6 +248,28 @@ static void Modbus_MapInputRegs(void)
     inputReg[ADR_INPUT_GPS_LON_LO] = (uint16_t)((uint32_t)gpsData.longitude & 0xFFFFu);
     inputReg[ADR_INPUT_GPS_SOG]    = gpsData.sog;
     inputReg[ADR_INPUT_GPS_COG]    = gpsData.cog;
+
+    /* Trạng thái tóm tắt hệ thống truyền thông & lưu trữ (FC04: 140..144) */
+    {
+        gnss_diag_info_t gps_diag;
+        sd_logger_diag_t log_diag;
+        GNSS_GetDiagInfo(&gps_diag);
+        SDLogger_GetDiag(&log_diag);
+
+        uint16_t sd_state = 0u;
+        if (log_diag.mount_state == SD_LOG_STATE_MOUNTED_OK) {
+            sd_state = 1u;
+        } else if ((SDCard_GetStatus() == SD_STATUS_ERROR) ||
+                   (log_diag.mount_state == SD_LOG_STATE_FS_ERROR)) {
+            sd_state = 2u;
+        }
+
+        inputReg[ADR_INPUT_SYS_MQTT_OK]        = IsSimConnectedServer() ? 1u : 0u;
+        inputReg[ADR_INPUT_SYS_GPS_STATUS]     = gps_diag.status;
+        inputReg[ADR_INPUT_SYS_SD_STATUS]      = sd_state;
+        inputReg[ADR_INPUT_SYS_SD_CSV_COUNT]   = log_diag.csv_write_count;
+        inputReg[ADR_INPUT_SYS_SD_OFFLINE_CNT] = log_diag.offline_pending;
+    }
     const uint32_t imd_pos_ohm = IMD_GetRisoPosOhm();
     const uint32_t imd_neg_ohm = IMD_GetRisoNegOhm();
     inputReg[ADR_INPUT_IMD_POS_RISO_KOHM] = u16_clamp_u32((imd_pos_ohm + 500u) / 1000u);
@@ -285,7 +290,7 @@ static void Modbus_MapInputRegs(void)
     inputReg[ADR_INPUT_DRIVER_ALM_MOTOR_TEMP] = ((driver_warning_mask & mask_motor_temp_high) != 0u) ? 1u : 0u;
     inputReg[ADR_INPUT_DRIVER_ALM_UNDER_VOLT] = ((driver_warning_mask & mask_under_voltage_batt) != 0u) ? 1u : 0u;
     inputReg[ADR_INPUT_DRIVER_ALM_OVER_VOLT] = ((driver_warning_mask & mask_over_voltage_batt) != 0u) ? 1u : 0u;
-    inputReg[ADR_INPUT_IMD_MEASURE_WARN] = IMD_GetDiagFlags();
+    inputReg[ADR_INPUT_IMD_MEASURE_WARN] = IMD_IsMeasureFault() ? 1u : 0u;
 
     inputReg[ADR_INPUT_DRIVER_VOLT]    = u16_from_float_scale(can_slider.slider_2.battery_voltage, 10.0f);
     inputReg[ADR_INPUT_DRIVER_CURRENT] = u16_from_float_s16_scale(can_slider.slider_2.dc_current, 10.0f);
@@ -293,8 +298,9 @@ static void Modbus_MapInputRegs(void)
     inputReg[ADR_INPUT_SPEED]          = (uint16_t)can_slider.slider_1.motor_rpm;
     inputReg[ADR_INPUT_MOTOR_TEMP]     = (uint16_t)can_slider.slider_1.motor_temp;
     inputReg[ADR_INPUT_DRIVER_TEMP]    = (uint16_t)can_slider.slider_1.controller_temp;
-    inputReg[ADR_INPUT_VELOCITY]       = (uint16_t)145;
-    if (vcu_ctx.outputs.disable_motor) inputReg[ADR_INPUT_VELOCITY] = 0;
+    inputReg[ADR_INPUT_VELOCITY] = (!vcu_ctx.outputs.disable_motor && (gpsData.state == 3u))
+                                   ? (uint16_t)((gpsData.sog + 5u) / 10u)
+                                   : 0u;
     if (vcu_ctx.accel_safety_interlock_active && (can_slider.effective_raw_err_code == ACCELERATOR_FAULT)) {
         inputReg[ADR_INPUT_DRIVER_FAULT] = 0u;
     }
@@ -374,9 +380,7 @@ static void Modbus_MapCoils(void)
 
 static void SlaverSerial_MessageReadHoldingHandle(Packet_Modbus_Slaver * msg)
 {
-    uint16_t cmd=msg->address;
-    uint8_t * ptr=(uint8_t *)&holdingReg[msg->address];
-    
+    (void)msg;
 }
 
 static void SlaverSerial_MessageReadInputHandle(Packet_Modbus_Slaver * msg)
@@ -386,9 +390,7 @@ static void SlaverSerial_MessageReadInputHandle(Packet_Modbus_Slaver * msg)
 
 static void SlaverSerial_MessagePresetMutilHandle(Packet_Modbus_Slaver * msg)
 {
-    uint16_t cmd=msg->address;
-    uint8_t * ptr=(uint8_t *)&holdingReg[msg->address];
-    
+    (void)msg;
 }
 
 void SlaverSerial_MessageHandle(Packet_Modbus_Slaver * msg)

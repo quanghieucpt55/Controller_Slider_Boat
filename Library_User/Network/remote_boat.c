@@ -70,7 +70,7 @@ void WriteBoat_Response_Remote(TYPE_GEN_REMOTE_CMD type ,uint8_t * ptr_data,uint
     uint8_t * cusor=boat_buf_response_remote;
     uint8_t * cusor_end=cusor+SIZE_BUF_RESPONSE_REMOTE;
     WriteChar_Buffer(&cusor,HEADER,cusor_end);
-    WriteInt16_Buffer(&cusor,ID_DEVICE,cusor_end);
+    WriteInt16_Buffer(&cusor,(uint16_t)(ID_DEVICE & 0xFFFFu),cusor_end);
     WriteChar_Buffer(&cusor,type,cusor_end);
     if(len_data>0)
     {

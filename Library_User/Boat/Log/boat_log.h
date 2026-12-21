@@ -2,7 +2,9 @@
 #define _BOAT_LOG_H_
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "cytypes.h"
+#include "realtime.h"
 
 #define TOTAL_EVENT_BOAT_LOG 50
 
@@ -78,5 +80,16 @@ uint8_t BoatEventLog_Dequeue(uint8_t * buf);
 void BoatEventLog_LoadFromRomToQueue(void);
 
 void BoatEventUpdate(void);
+
+/**
+ * Lấy thời gian hiệu lực cho hệ thống Log / FatFs / MQTT:
+ * - Ưu tiên 1: currentTime từ RTC DS1302 (hoặc đã đồng bộ từ Server/GPS).
+ * - Ưu tiên 2: Giờ vệ tinh GPS L70 quy đổi sang giờ Việt Nam (UTC+7).
+ * - Ưu tiên 3: Thời gian Uptime kể từ lúc bật mạch (trả về false để báo chưa có ngày lịch thực).
+ */
+bool Boat_GetEffectiveTime(realtime_t *out);
+
+/** Đẩy sự kiện lưu bù từ thẻ SD vào hàng đợi gửi MQTT (trả true nếu queue RAM còn chỗ). */
+bool BoatEventLog_PushFromOffline(const boat_event_log_t *ev);
 
 #endif

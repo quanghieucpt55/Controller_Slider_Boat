@@ -13,6 +13,7 @@
 #include "ads1115.h"
 #include "main.h"
 #include "jikong_can.h"
+#include "dwt_delay.h"
 #include <string.h>
 
 #define IMD_ADS1115_ADDR_7BIT           (0x4Bu)
@@ -26,6 +27,7 @@
 #define IMD_ADC_CONV_TIMEOUT_MS         (100u)
 #define IMD_ADC_POLL_MIN_MS             (5u)
 #define IMD_I2C_ERROR_BACKOFF_MS        (200u)
+#define IMD_REINIT_INTERVAL_MS          (3000u) /* chu kỳ tự dò lại ADS1115 khi mất kết nối I2C */
 #define IMD_AVG_WINDOW                  (4u)
 #define IMD_RISO_FAULT_OHM              (48000u)
 
@@ -70,6 +72,8 @@ typedef struct {
 
 typedef struct {
 	bool init_ok;
+	I2C_HandleTypeDef *hi2c;
+	uint32_t reinit_tick;
 	uint32_t cycle_tick;
 	uint32_t phase_tick;
 	uint32_t adc_poll_tick;
@@ -118,6 +122,79 @@ static bool IMD_I2cAllowed(uint32_t now)
 static void IMD_NoteI2cError(uint32_t now)
 {
 	imd.i2c_backoff_until = now + IMD_I2C_ERROR_BACKOFF_MS;
+}
+
+/* Địa chỉ 7-bit có thể có của ADS1115 (ADDR nối VDD/GND/SCL/SDA), ưu tiên 0x4B theo mạch hiện tại */
+static const uint8_t k_ads1115_addrs[4] = { IMD_ADS1115_ADDR_7BIT, 0x48u, 0x49u, 0x4Au };
+
+/*
+ * Giải phóng bus I2C1 (PB8=SCL, PB9=SDA) khi ADS1115 giữ SDA ở mức thấp
+ * (ví dụ MCU reset mềm giữa chừng một khung truyền): 9 xung SCL + STOP + SWRST.
+ * Tổng thời gian ~0.25 ms, không chặn các tác vụ khác.
+ */
+static void IMD_RecoverI2cBus(I2C_HandleTypeDef *hi2c)
+{
+	GPIO_InitTypeDef gpio = {0};
+
+	if (hi2c == NULL || hi2c->Instance != I2C1) {
+		return;
+	}
+
+	(void)HAL_I2C_DeInit(hi2c);
+
+	__HAL_RCC_GPIOB_CLK_ENABLE();
+	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8 | GPIO_PIN_9, GPIO_PIN_SET);
+	gpio.Pin = GPIO_PIN_8 | GPIO_PIN_9;
+	gpio.Mode = GPIO_MODE_OUTPUT_OD;
+	gpio.Pull = GPIO_PULLUP;
+	gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+	HAL_GPIO_Init(GPIOB, &gpio);
+	CyDelayUs(10u);
+
+	/* 9 xung SCL, SDA nhả HIGH để slave nhả bit đang giữ */
+	for (uint8_t i = 0u; i < 9u; i++) {
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);
+		CyDelayUs(10u);
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);
+		CyDelayUs(10u);
+	}
+
+	/* Điều kiện STOP: SDA lên HIGH khi SCL đang HIGH */
+	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);
+	CyDelayUs(10u);
+	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
+	CyDelayUs(10u);
+	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);
+	CyDelayUs(10u);
+	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+	CyDelayUs(10u);
+
+	/* Reset mềm ngoại vi I2C1 rồi khởi tạo lại (MspInit trả PB8/PB9 về AF4) */
+	__HAL_RCC_I2C1_CLK_ENABLE();
+	I2C1->CR1 |= I2C_CR1_SWRST;
+	CyDelayUs(10u);
+	I2C1->CR1 &= ~I2C_CR1_SWRST;
+
+	hi2c->ErrorCode = HAL_I2C_ERROR_NONE;
+	hi2c->State = HAL_I2C_STATE_RESET;
+	(void)HAL_I2C_Init(hi2c);
+}
+
+/* Dò ADS1115 ở các địa chỉ 0x4B/0x48/0x49/0x4A; thành công thì bật lại đo */
+static bool IMD_TryProbeAds1115(I2C_HandleTypeDef *hi2c)
+{
+	for (uint8_t i = 0u; i < sizeof(k_ads1115_addrs); i++) {
+		ADS1115_SetAddress(k_ads1115_addrs[i]);
+		if (ADS1115_Init(hi2c, IMD_ADS_DATA_RATE, IMD_ADS_PGA) == HAL_OK) {
+			imd.init_ok = true;
+			imd.measure_fault = false;
+			imd.consecutive_fail_cycles = 0u;
+			imd.phase = PH_IDLE;
+			imd.cycle_tick = HAL_GetTick();
+			return true;
+		}
+	}
+	return false;
 }
 
 static void IMD_SetRelayOutputs(bool pos_on, bool neg_on)
@@ -303,6 +380,14 @@ static void IMD_EndCycle(uint32_t now)
 		                imd.step_ok[STEP_POS] && imd.step_ok[STEP_NEG];
 		IMD_ComputeRiso();
 		IMD_UpdateMeasureFaultByCycle(ok);
+		/* Nhiều chu kỳ đo liên tiếp lỗi -> giải phóng bus I2C và dò lại ADS1115 */
+		if (!ok && imd.hi2c != NULL &&
+		    (imd.consecutive_fail_cycles == 3u ||
+		     (imd.measure_fault && (now - imd.reinit_tick) >= IMD_REINIT_INTERVAL_MS))) {
+			imd.reinit_tick = now;
+			IMD_RecoverI2cBus(imd.hi2c);
+			(void)IMD_TryProbeAds1115(imd.hi2c);
+		}
 	}
 	imd.phase = PH_IDLE;
 	imd.cycle_tick = now;
@@ -373,19 +458,18 @@ void IMD_Init(I2C_HandleTypeDef *hi2c)
 	IMD_SetRelayOutputs(false, false);
 	imd.phase = PH_IDLE;
 
-	ADS1115_SetAddress(IMD_ADS1115_ADDR_7BIT);
-	if (ADS1115_Init(hi2c, IMD_ADS_DATA_RATE, IMD_ADS_PGA) == HAL_OK) {
-		imd.init_ok = true;
-	} else {
-		ADS1115_SetAddress(0x48u);
-		if (ADS1115_Init(hi2c, IMD_ADS_DATA_RATE, IMD_ADS_PGA) == HAL_OK) {
-			imd.init_ok = true;
-		}
+	imd.hi2c = hi2c;
+	imd.reinit_tick = HAL_GetTick();
+
+	if (hi2c != NULL && __HAL_I2C_GET_FLAG(hi2c, I2C_FLAG_BUSY)) {
+		IMD_RecoverI2cBus(hi2c);
 	}
-	if (imd.init_ok) {
-		imd.cycle_tick = HAL_GetTick();
-	} else {
-		imd.measure_fault = true;
+	if (!IMD_TryProbeAds1115(hi2c)) {
+		IMD_RecoverI2cBus(hi2c);
+		if (!IMD_TryProbeAds1115(hi2c)) {
+			imd.measure_fault = true;
+			imd.reinit_tick = HAL_GetTick();
+		}
 	}
 }
 
@@ -396,6 +480,12 @@ void IMD_Task(void)
 	float mv = 0.0f;
 
 	if (!imd.init_ok) {
+		/* Chưa thấy ADS1115: tự dò lại mỗi 3 giây (không chặn) */
+		if (imd.hi2c != NULL && (now - imd.reinit_tick) >= IMD_REINIT_INTERVAL_MS) {
+			imd.reinit_tick = now;
+			IMD_RecoverI2cBus(imd.hi2c);
+			(void)IMD_TryProbeAds1115(imd.hi2c);
+		}
 		return;
 	}
 

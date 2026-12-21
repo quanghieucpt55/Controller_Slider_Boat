@@ -99,10 +99,12 @@ uint32_t current_time = HAL_GetTick();
 uint8_t error_list[18];
 uint8_t error_count = collect_errors(error_list);
 
-// Nếu không có lỗi, tắt cả 2 LED và reset state machine
+// Nếu không có lỗi, tắt LED_RED (PB0) và trả LED_GREEN (PB1) về cho Heartbeat
 if (error_count == 0) {
-	HAL_GPIO_WritePin(GPIOD, GPIO_PIN_10, GPIO_PIN_RESET); // LED đỏ
-	HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5, GPIO_PIN_RESET);  // LED xanh
+	HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_RESET);
+	if (led_error_ctrl.state != LED_ERROR_IDLE) {
+		HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_RESET);
+	}
 	led_error_ctrl.state = LED_ERROR_IDLE;
 	led_error_ctrl.error_count = 0;
 	return;
@@ -120,10 +122,12 @@ if (error_count != led_error_ctrl.error_count) {
 	}
 }
 
-// Xử lý state machine
+// Xử lý state machine (PB1 = LED_GREEN, PB0 = LED_RED)
 switch (led_error_ctrl.state) {
 	case LED_ERROR_IDLE:
 	// Bắt đầu hiển thị lỗi đầu tiên - Xanh nháy 1 lần
+	HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_RESET);
 	led_error_ctrl.current_error_idx = 0;
 	led_error_ctrl.blink_count = 0;
 	led_error_ctrl.last_blink_time = current_time;
@@ -132,9 +136,9 @@ switch (led_error_ctrl.state) {
 	
 	case LED_ERROR_SHOW_GREEN_1:
 	// Xanh nháy 1 lần (báo hiệu sắp hiển thị chữ số đầu)
-	if (!blink_led(GPIOC, GPIO_PIN_5, 1, &led_error_ctrl)) {
+	if (!blink_led(LED_GREEN_GPIO_Port, LED_GREEN_Pin, 1, &led_error_ctrl)) {
 		// Đã hoàn thành nháy xanh 1 lần
-		HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5, GPIO_PIN_RESET);
+		HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_RESET);
 		led_error_ctrl.blink_count = 0; // reset count cho lần nháy sau
 		led_error_ctrl.last_blink_time = current_time;
 		led_error_ctrl.state = LED_ERROR_SHOW_RED_FIRST_DIGIT;
@@ -146,9 +150,9 @@ switch (led_error_ctrl.state) {
 	uint8_t error_code = led_error_ctrl.error_list[led_error_ctrl.current_error_idx];
 	uint8_t first_digit = error_code / 10; // Chữ số hàng chục
 	
-	if (!blink_led(GPIOD, GPIO_PIN_10, first_digit, &led_error_ctrl)) {
+	if (!blink_led(LED_RED_GPIO_Port, LED_RED_Pin, first_digit, &led_error_ctrl)) {
 		// Đã hoàn thành nháy đỏ chữ số đầu
-		HAL_GPIO_WritePin(GPIOD, GPIO_PIN_10, GPIO_PIN_RESET);
+		HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_RESET);
 		led_error_ctrl.state = LED_ERROR_PAUSE_AFTER_FIRST;
 		led_error_ctrl.pause_start_time = current_time;
 	}
@@ -166,9 +170,9 @@ switch (led_error_ctrl.state) {
 	
 	case LED_ERROR_SHOW_GREEN_2:
 	// Xanh nháy 2 lần (báo hiệu sắp hiển thị chữ số thứ hai)
-	if (!blink_led(GPIOC, GPIO_PIN_5, 2, &led_error_ctrl)) {
+	if (!blink_led(LED_GREEN_GPIO_Port, LED_GREEN_Pin, 2, &led_error_ctrl)) {
 		// Đã hoàn thành nháy xanh 2 lần
-		HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5, GPIO_PIN_RESET);
+		HAL_GPIO_WritePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin, GPIO_PIN_RESET);
 		led_error_ctrl.blink_count = 0;
 		led_error_ctrl.last_blink_time = current_time;
 		led_error_ctrl.state = LED_ERROR_SHOW_RED_SECOND_DIGIT;
@@ -180,9 +184,9 @@ switch (led_error_ctrl.state) {
 	uint8_t error_code = led_error_ctrl.error_list[led_error_ctrl.current_error_idx];
 	uint8_t second_digit = error_code % 10; // Chữ số hàng đơn vị
 	
-	if (!blink_led(GPIOD, GPIO_PIN_10, second_digit, &led_error_ctrl)) {
+	if (!blink_led(LED_RED_GPIO_Port, LED_RED_Pin, second_digit, &led_error_ctrl)) {
 		// Đã hoàn thành nháy đỏ chữ số thứ hai
-		HAL_GPIO_WritePin(GPIOD, GPIO_PIN_10, GPIO_PIN_RESET);
+		HAL_GPIO_WritePin(LED_RED_GPIO_Port, LED_RED_Pin, GPIO_PIN_RESET);
 		led_error_ctrl.state = LED_ERROR_PAUSE_BETWEEN_ERRORS;
 		led_error_ctrl.pause_start_time = current_time;
 	}

@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "stm32f4xx_hal.h"
 
-/* W25Q trên PE7–PE10 (schematic không có AF SPI HW) */
+/* W25Q trên PE8–PE11 (schematic không có AF SPI HW) */
 void SoftSpiFlash_InitPins(void);
 HAL_StatusTypeDef SoftSpiFlash_TransmitReceive(uint8_t *tx, uint8_t *rx, size_t size);
 HAL_StatusTypeDef SoftSpiFlash_Transmit(uint8_t *tx, size_t size);

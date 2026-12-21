@@ -30,10 +30,12 @@ static void VCU_ApplyDriverFaultOverride(void);
 static void VCU_UpdateInputs(void);
 static void VCU_ApplyOutputs(void);
 static void VCU_UpdateOutput(void);
+#ifdef VCU_MULTI_LEVEL_IGNITION
+static void VCU_UpdatePowerRelays(void);
+#endif
 
 static void VCU_OnEnterState(vcu_state_t state);
-static void VCU_OnExitState(vcu_state_t state);
-static void VCU_TransitionTo(vcu_state_t next_state);
+static void VCU_TransitionTo(vcu_state_t state);
 
 /* Ngưỡng nhận biết "đang đạp ga" theo raw */
 #define ACCEL_RAW_ACTIVE_THRESHOLD   (1u)
@@ -43,16 +45,58 @@ static void VCU_TransitionTo(vcu_state_t next_state);
 #define HMI_LOST_TIMEOUT_MS          (5000u)
 #define HMI_STARTUP_GRACE_MS         (8000u)
 
+/* Mốc tính ân hạn khởi động Driver: với khóa 2 nấc driver chỉ có điện khi contactor ON */
+#ifdef VCU_MULTI_LEVEL_IGNITION
+#define DRIVER_REF_TICK    (vcu_ctx.contactor_on_tick)
+#define DRIVER_REF_ACTIVE  (vcu_ctx.outputs.contactor_on)
+#else
+#define DRIVER_REF_TICK    (vcu_ctx.last_ksi_tick)
+#define DRIVER_REF_ACTIVE  (true)
+#endif
+
 #ifdef VCU_MULTI_LEVEL_IGNITION
 
-#define IGNITION_CONTACTOR_RELEASE_DELAY_MS  (3000u)
+#define IGNITION_DEBOUNCE_MS                  (20u)
+#define IGNITION_LEVEL1_TO_CONTACTOR_DELAY_MS (3000u)
+#define IGNITION_CONTACTOR_RELEASE_DELAY_MS   (3000u)
+
+typedef struct {
+	bool raw_last;
+	bool stable;
+	uint32_t change_tick;
+} ign_pin_debounce_t;
+
+static ign_pin_debounce_t s_ign_lvl1_db;
+static ign_pin_debounce_t s_ign_lvl2_db;
+
+/* Opto PC817 active-LOW: GPIO_PIN_RESET = có tín hiệu (ON). Trả về trạng thái đã chống dội. */
+static bool VCU_DebounceActiveLowPin(ign_pin_debounce_t *db, GPIO_TypeDef *port, uint16_t pin)
+{
+	const bool raw = (HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_RESET);
+	const uint32_t now = HAL_GetTick();
+
+	if (raw != db->raw_last) {
+		db->raw_last = raw;
+		db->change_tick = now;
+	} else if ((raw != db->stable) && ((now - db->change_tick) >= IGNITION_DEBOUNCE_MS)) {
+		db->stable = raw;
+	}
+	return db->stable;
+}
 
 static ignition_level_t VCU_ReadIgnitionLevel(void)
 {
 	const bool level_1_active =
-			(HAL_GPIO_ReadPin(IGN_LEVEL1_GPIO_Port, IGN_LEVEL1_Pin) == GPIO_PIN_SET);
+			VCU_DebounceActiveLowPin(&s_ign_lvl1_db, IGN_LEVEL1_GPIO_Port, IGN_LEVEL1_Pin);
 	const bool level_2_active =
-			(HAL_GPIO_ReadPin(IGN_LEVEL2_GPIO_Port, IGN_LEVEL2_Pin) == GPIO_PIN_SET);
+			VCU_DebounceActiveLowPin(&s_ign_lvl2_db, IGN_LEVEL2_GPIO_Port, IGN_LEVEL2_Pin);
+
+	/* Mốc bật Nấc 1 (cạnh lên) để tính 3s trước khi đóng contactor */
+	if (level_1_active && !vcu_ctx.level1_active) {
+		vcu_ctx.level1_on_tick = HAL_GetTick();
+	}
+	vcu_ctx.level1_active = level_1_active;
+	vcu_ctx.level2_active = level_2_active;
 
 	if (!level_1_active && !level_2_active) {
 		return IGNITION_LEVEL_0;
@@ -60,7 +104,8 @@ static ignition_level_t VCU_ReadIgnitionLevel(void)
 	if (level_1_active && !level_2_active) {
 		return IGNITION_LEVEL_1;
 	}
-	if (!level_1_active && level_2_active) {
+	if (level_1_active && level_2_active) {
+		/* Nấc 2 giữ nguyên tín hiệu Nấc 1 */
 		return IGNITION_LEVEL_2;
 	}
 
@@ -77,10 +122,6 @@ static vcu_state_t VCU_StateHandleError(void);
 static void VCU_ChargerModeEnter(void);
 static void VCU_ErrorModeEnter(void);
 static void VCU_InitModeEnter(void);
-
-static void VCU_ErrorModeExit(void);
-static void VCU_ChargerModeExit(void);
-static void VCU_InitModeExit(void);
 
 /**
  * @brief Khởi tạo VCU State Machine
@@ -107,7 +148,10 @@ void VCU_StateInit(void)
 #ifdef VCU_MULTI_LEVEL_IGNITION
 	vcu_ctx.inputs.ignition_level = IGNITION_LEVEL_0;
 	vcu_ctx.last_ignition_level = IGNITION_LEVEL_0;
-	vcu_ctx.last_ignition_level_tick = HAL_GetTick();
+	memset(&s_ign_lvl1_db, 0, sizeof(s_ign_lvl1_db));
+	memset(&s_ign_lvl2_db, 0, sizeof(s_ign_lvl2_db));
+	s_ign_lvl1_db.change_tick = HAL_GetTick();
+	s_ign_lvl2_db.change_tick = HAL_GetTick();
 #endif
 
 	DriverFaultConfig_Init();
@@ -214,17 +258,13 @@ void VCU_StateTask(void)
 	 * - Sau 3s mới tắt contactor và trở về INIT
 	 */
 	const bool ksi_is_off = (!vcu_ctx.inputs.KSI);
+#ifdef VCU_MULTI_LEVEL_IGNITION
+	/* Khóa 2 nấc: đóng/nhả contactor + disable motor theo nấc khóa */
+	VCU_UpdatePowerRelays();
+#else
 	if (ksi_is_off) {
 		const bool ksi_off_delay_done = ((HAL_GetTick() - vcu_ctx.last_ksi_tick) >= 3000U);
 		if (ksi_off_delay_done) {
-			vcu_ctx.inputs.contactor_request = false;
-		}
-	}
-#ifdef VCU_MULTI_LEVEL_IGNITION
-	else if (vcu_ctx.inputs.ignition_level != IGNITION_LEVEL_2) {
-		const bool level_release_delay_done =
-				((HAL_GetTick() - vcu_ctx.last_ignition_level_tick) >= IGNITION_CONTACTOR_RELEASE_DELAY_MS);
-		if (level_release_delay_done) {
 			vcu_ctx.inputs.contactor_request = false;
 		}
 	}
@@ -337,6 +377,12 @@ bool VCU_IsManualMotorControlAllowed(void)
 		return false;
 	}
 
+#ifdef VCU_MULTI_LEVEL_IGNITION
+	if ((vcu_ctx.inputs.ignition_level != IGNITION_LEVEL_2) || (!vcu_ctx.outputs.contactor_on)) {
+		return false;
+	}
+#endif
+
 	return (vcu_state == VCU_STATE_PHYSICAL) ||
 		   ((vcu_state == VCU_STATE_ERROR) && vcu_ctx.system_fault_active);
 }
@@ -356,10 +402,31 @@ static void VCU_UpdateInputs(void) {
 
 #ifdef VCU_MULTI_LEVEL_IGNITION
 	if (vcu_ctx.inputs.ignition_level != vcu_ctx.last_ignition_level) {
+		const ignition_level_t prev_ign_level = vcu_ctx.last_ignition_level;
 		vcu_ctx.last_ignition_level = vcu_ctx.inputs.ignition_level;
-		vcu_ctx.last_ignition_level_tick = HAL_GetTick();
+
+		/* Vào Nấc 2: nếu đang đạp ga thì khóa interlock, yêu cầu nhả ga */
+		if (vcu_ctx.inputs.ignition_level == IGNITION_LEVEL_2) {
+			vcu_ctx.accel_press_since_ksi_on = false;
+			if (can_slider.slider_2.thr_Val >= ACCEL_RAW_ACTIVE_THRESHOLD) {
+				vcu_ctx.inputs.disable_motor_request = true;
+				vcu_ctx.accel_safety_interlock_active = true;
+			}
+		}
+
+		/* Rời Nấc 2: disable motor ngay, bắt đầu đếm 3s để nhả coil contactor */
+		if (prev_ign_level == IGNITION_LEVEL_2) {
+			vcu_ctx.level2_off_tick = HAL_GetTick();
+			vcu_ctx.inputs.disable_motor_request = true;
+			vcu_ctx.inputs.init_completed = false;
+			vcu_ctx.accel_safety_interlock_active = false;
+			vcu_ctx.last_accel_release_tick = 0u;
+		}
 	}
 #endif
+
+	/* Relay màn hình YPC: bật ngay khi có Nấc 1 (KSI) */
+	vcu_ctx.inputs.ypc_request = vcu_ctx.inputs.KSI;
 
 	/* Bắt cạnh KSI (ON/OFF) */
 	if (vcu_ctx.inputs.KSI != vcu_ctx.last_KSI) {
@@ -422,6 +489,16 @@ static void VCU_UpdateInputs(void) {
 	// Override 4 lỗi nhiệt/điện áp theo ngưỡng trung tâm (không lấy các bit error 4 loại này từ controller).
 	VCU_ApplyDriverFaultOverride();
 
+	/* Đang ở INIT mà cần ga chưa về 0 (kéo ga sẵn trước khi khởi động):
+	 * khóa interlock an toàn, yêu cầu nhả hết ga giữ 200ms trước khi cho chạy. */
+	if (!vcu_ctx.accel_safety_interlock_active &&
+		vcu_ctx.inputs.KSI &&
+		(vcu_state == VCU_STATE_INIT) &&
+		(can_slider.slider_2.thr_Val >= ACCEL_RAW_ACTIVE_THRESHOLD)) {
+		vcu_ctx.inputs.disable_motor_request = true;
+		vcu_ctx.accel_safety_interlock_active = true;
+	}
+
 	/* Nếu lần đầu nhấn ga kể từ khi KSI ON mà xuất hiện ACCELERATOR_FAULT
 	 * thì coi là interlock an toàn (không báo lỗi). */
 	if (!vcu_ctx.accel_safety_interlock_active &&
@@ -435,17 +512,21 @@ static void VCU_UpdateInputs(void) {
 	}
 	/* Interlock: yêu cầu nhả ga */
 	if (vcu_ctx.accel_safety_interlock_active) {
-		if (can_slider.slider_2.thr_Val < ACCEL_RAW_ACTIVE_THRESHOLD)
-			if (vcu_ctx.last_accel_release_tick == 0)
+		if (can_slider.slider_2.thr_Val < ACCEL_RAW_ACTIVE_THRESHOLD) {
+			if (vcu_ctx.last_accel_release_tick == 0) {
 				vcu_ctx.last_accel_release_tick = HAL_GetTick();
-			else if ((HAL_GetTick() - vcu_ctx.last_accel_release_tick) >= 200) {
+			} else if ((HAL_GetTick() - vcu_ctx.last_accel_release_tick) >= 200) {
 				vcu_ctx.accel_safety_interlock_active = false;
-				if (vcu_state == VCU_STATE_PHYSICAL)
+				if (vcu_state == VCU_STATE_PHYSICAL) {
 					vcu_ctx.inputs.disable_motor_request = false;
+				}
 				vcu_ctx.last_accel_release_tick = 0;
 				vcu_ctx.slider_critical_error = false;
 				boat_error_count.count_error_slider = 0;
 			}
+		} else {
+			vcu_ctx.last_accel_release_tick = 0;
+		}
 	}
 
 	/* Nếu lỗi chân ga do interlock thì không coi là critical fault */
@@ -454,7 +535,7 @@ static void VCU_UpdateInputs(void) {
 	const bool driver_fault_reporting_ready =
 			(vcu_ctx.inputs.KSI && vcu_ctx.outputs.contactor_on);
 	const bool ignore_driver_comm_error_startup =
-			((HAL_GetTick() - vcu_ctx.last_ksi_tick) < DRIVER_ERR_IGNORE_MS);
+			((HAL_GetTick() - DRIVER_REF_TICK) < DRIVER_ERR_IGNORE_MS);
 	if (driver_fault_reporting_ready &&
 		(can_slider.effective_error_code != 0u) &&
 		!accel_fault_safety_mode &&
@@ -465,8 +546,11 @@ static void VCU_UpdateInputs(void) {
 		vcu_ctx.inputs.slider_critical_error = false;
 		if (vcu_ctx.accel_safety_interlock_active) {
 			vcu_ctx.inputs.slider_ok = false;
-		} else if (can_slider.slider_2.battery_voltage > 0 && can_slider.slider_1.vehicle_mode.forward == 0
-				&& can_slider.slider_1.vehicle_mode.reverse == 0 && can_slider.slider_1.motor_rpm < 100) {
+		} else if (can_slider.slider_2.battery_voltage > 0
+				&& can_slider.slider_2.thr_Val < ACCEL_RAW_ACTIVE_THRESHOLD
+				&& can_slider.slider_1.vehicle_mode.forward == 0
+				&& can_slider.slider_1.vehicle_mode.reverse == 0
+				&& can_slider.slider_1.motor_rpm < 100) {
 			vcu_ctx.inputs.slider_ok = true;
 		} else {
 			vcu_ctx.inputs.slider_ok = false;
@@ -479,8 +563,9 @@ static void VCU_UpdateInputs(void) {
 
 	vcu_ctx.inputs.driver_can_lost = false;
 	const bool driver_grace_period_done =
-			((HAL_GetTick() - vcu_ctx.last_ksi_tick) >= DRIVER_STARTUP_GRACE_MS);
+			((HAL_GetTick() - DRIVER_REF_TICK) >= DRIVER_STARTUP_GRACE_MS);
 	if (vcu_ctx.inputs.KSI &&
+		DRIVER_REF_ACTIVE &&
 		driver_grace_period_done &&
 		!Can_Slider_IsAlive(DRIVER_CAN_LOST_TIMEOUT_MS)) {
 		vcu_ctx.inputs.driver_can_lost = true;
@@ -511,6 +596,39 @@ static void VCU_UpdateInputs(void) {
 	                                      (bms.batt1.soc_percent >= 100);
 
 }
+
+#ifdef VCU_MULTI_LEVEL_IGNITION
+/**
+ * @brief Điều khiển coil contactor + disable motor theo nấc khóa điện.
+ * - Nấc 2 + Nấc 1 đã ON đủ 3s (không sạc, không lỗi) -> đóng coil contactor.
+ * - Rời Nấc 2 -> disable motor ngay, 3s sau mới nhả coil contactor.
+ */
+static void VCU_UpdatePowerRelays(void)
+{
+	const uint32_t now = HAL_GetTick();
+
+	if (vcu_ctx.inputs.ignition_level == IGNITION_LEVEL_2) {
+		if (vcu_ctx.inputs.charger_plugged) {
+			vcu_ctx.inputs.contactor_request = false;
+			vcu_ctx.inputs.disable_motor_request = true;
+		} else if (!vcu_ctx.inputs.contactor_request) {
+			if (vcu_ctx.level1_active &&
+				((now - vcu_ctx.level1_on_tick) >= IGNITION_LEVEL1_TO_CONTACTOR_DELAY_MS) &&
+				!vcu_ctx.critical_fault_active &&
+				!vcu_ctx.system_fault_active) {
+				vcu_ctx.inputs.contactor_request = true;
+			}
+		}
+	} else {
+		vcu_ctx.inputs.disable_motor_request = true;
+		vcu_ctx.inputs.init_completed = false;
+		if (vcu_ctx.inputs.contactor_request &&
+			((now - vcu_ctx.level2_off_tick) >= IGNITION_CONTACTOR_RELEASE_DELAY_MS)) {
+			vcu_ctx.inputs.contactor_request = false;
+		}
+	}
+}
+#endif
 
 static void VCU_RefreshFaultStatus(void)
 {
@@ -590,10 +708,10 @@ static bool VCU_BMSCriticalError(void)
  */
 static void VCU_ApplyOutputs(void)
 {
-#if BOARD_HOLD_CTR_OUT_OFF
-	/* Bring-up: không đụng GPIO relay (giữ mức init OFF) */
-	return;
-#else
+	HAL_GPIO_WritePin(RELAY_YPC_GPIO_Port,
+			  RELAY_YPC_Pin,
+			  vcu_ctx.outputs.ypc_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
 	HAL_GPIO_WritePin(RELAY_CONTACTOR_GPIO_Port,
 			  RELAY_CONTACTOR_Pin,
 			  vcu_ctx.outputs.contactor_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -601,7 +719,6 @@ static void VCU_ApplyOutputs(void)
 	HAL_GPIO_WritePin(RELAY_DISABLE_MOTOR_GPIO_Port,
 			  RELAY_DISABLE_MOTOR_Pin,
 			  vcu_ctx.outputs.disable_motor ? GPIO_PIN_SET : GPIO_PIN_RESET);
-#endif
 }
 
 /**
@@ -609,9 +726,12 @@ static void VCU_ApplyOutputs(void)
  */
 static void VCU_UpdateOutput(void)
 {
+	vcu_ctx.outputs.ypc_on = vcu_ctx.inputs.ypc_request;
+
 	if (vcu_ctx.outputs.contactor_on != vcu_ctx.inputs.contactor_request) 
 	{
 		vcu_ctx.outputs.contactor_on = vcu_ctx.inputs.contactor_request;
+		vcu_ctx.contactor_on_tick = vcu_ctx.outputs.contactor_on ? HAL_GetTick() : 0u;
 	}
 
 	if (vcu_ctx.outputs.disable_motor != vcu_ctx.inputs.disable_motor_request) 
@@ -636,29 +756,8 @@ static void VCU_OnEnterState(vcu_state_t state)
 	}
 }
 
-/**
- * @brief Hàm được gọi khi rời khỏi một trạng thái
- */
-static void VCU_OnExitState(vcu_state_t state)
-{
-	if (state == VCU_STATE_CHARGE) {
-		VCU_ChargerModeExit();
-	}
-	if (state == VCU_STATE_ERROR) {
-		VCU_ErrorModeExit();
-	}
-	if (state == VCU_STATE_INIT) {
-		VCU_InitModeExit();
-	}
-}
-
-/**
- * @brief Thực hiện chuyển đổi trạng thái
- * 
- */
 static void VCU_TransitionTo(vcu_state_t next_state)
 {
-	//VCU_OnExitState(vcu_state);
 	vcu_state = next_state;
 	VCU_OnEnterState(next_state);
 }
@@ -681,6 +780,16 @@ static void VCU_TransitionTo(vcu_state_t next_state)
  */
 static vcu_state_t VCU_StateHandleInit(void)
 {
+#ifdef VCU_MULTI_LEVEL_IGNITION
+	/* Chỉ Nấc 2 mới xét tiếp. KHÔNG xóa contactor_request ở đây để giữ bộ đếm 3s nhả contactor. */
+	if (vcu_ctx.inputs.ignition_level != IGNITION_LEVEL_2) {
+		vcu_ctx.accel_init = false;
+		vcu_ctx.inputs.disable_motor_request = true;
+		vcu_ctx.inputs.init_completed = false;
+		return VCU_STATE_INIT;
+	}
+#endif
+
 	/* Kiểm tra Critical Error - nếu có lỗi nghiêm trọng, chuyển ngay sang ERROR */
 	if (vcu_ctx.critical_fault_active || vcu_ctx.system_fault_active) {
 		vcu_ctx.accel_init = false;
@@ -694,29 +803,14 @@ static vcu_state_t VCU_StateHandleInit(void)
 	/* Nếu BMS OK, Contactor ON + Slider OK, No Charger → chuyển thẳng sang Physical MODE */
 //	if (vcu_ctx.inputs.bms_ok &&
 #ifdef VCU_MULTI_LEVEL_IGNITION
-	if (vcu_ctx.inputs.ignition_level == IGNITION_LEVEL_INVALID) {
-		vcu_ctx.inputs.contactor_request = false;
-		vcu_ctx.inputs.disable_motor_request = true;
-		vcu_ctx.inputs.init_completed = false;
-		return VCU_STATE_INIT;
-	}
-
-	if (vcu_ctx.inputs.ignition_level == IGNITION_LEVEL_1) {
-		vcu_ctx.inputs.contactor_request = false;
-		vcu_ctx.inputs.disable_motor_request = true;
-		vcu_ctx.inputs.init_completed = false;
-		return VCU_STATE_INIT;
-	}
-
-	if (vcu_ctx.inputs.ignition_level == IGNITION_LEVEL_2) {
-		if ((vcu_ctx.precharge_start_tick != 0u) &&
-			((HAL_GetTick() - vcu_ctx.precharge_start_tick) >= 1000U)) {
-			if (vcu_ctx.inputs.slider_ok) {
-				vcu_ctx.inputs.contactor_request = true;
-				vcu_ctx.inputs.init_completed = true;
-				vcu_ctx.inputs.disable_motor_request = false;
-				return VCU_STATE_PHYSICAL;
-			}
+	/* Nấc 2: contactor đã đóng + Nấc 1 đã ON đủ 3s + driver sẵn sàng -> cho phép chạy */
+	if (vcu_ctx.outputs.contactor_on &&
+		vcu_ctx.level1_active &&
+		((HAL_GetTick() - vcu_ctx.level1_on_tick) >= IGNITION_LEVEL1_TO_CONTACTOR_DELAY_MS)) {
+		if (vcu_ctx.inputs.slider_ok) {
+			vcu_ctx.inputs.init_completed = true;
+			vcu_ctx.inputs.disable_motor_request = false;
+			return VCU_STATE_PHYSICAL;
 		}
 	}
 #else
@@ -839,7 +933,7 @@ static vcu_state_t VCU_StateHandleCharge(void)
 		&& can_slider.motor_direc != 0) 
 		vcu_ctx.accel_charge = true;
 	else
-		
+		vcu_ctx.accel_charge = false;
 
 	if (vcu_ctx.critical_fault_active || vcu_ctx.system_fault_active) {
 		vcu_ctx.accel_charge = false;
@@ -901,8 +995,9 @@ static vcu_state_t VCU_StateHandleError(void)
  */
 static void VCU_ChargerModeEnter(void)
 {
-	/* Tắt động cơ khi vào chế độ sạc */
+	/* Tắt động cơ và nhả contactor khi vào chế độ sạc */
 	vcu_ctx.inputs.disable_motor_request = true;
+	vcu_ctx.inputs.contactor_request = false;
 }
 
 static void VCU_ErrorModeEnter(void)
@@ -915,88 +1010,4 @@ static void VCU_ErrorModeEnter(void)
 static void VCU_InitModeEnter(void)
 {
 	vcu_ctx.inputs.disable_motor_request = true;
-}
-/**
- * @brief Hàm được gọi khi rời khỏi trạng thái CHARGE
- * 
- * Thực hiện các bước dọn dẹp khi kết thúc sạc:
- * - BMS sẽ tự động quản lý việc dừng sạc
- * - VCU chỉ cần reset các biến trạng thái nội bộ
- * 
- * Lưu ý: BMS quản lý bộ sạc, VCU không cần gửi lệnh dừng sạc
- */
-static void VCU_ChargerModeExit(void)
-{
-	/* BMS tự động quản lý việc dừng sạc */
-	vcu_ctx.inputs.disable_motor_request = false;
-}
-
-static void VCU_ErrorModeExit(void)
-{
-	vcu_ctx.inputs.disable_motor_request = false;
-}
-
-static void VCU_InitModeExit(void) 
-{
-	vcu_ctx.inputs.disable_motor_request = false;
-}
-
-/**
- * @brief Lấy bitmask các menu được phép hiển thị dựa trên VCU state hiện tại
- * 
- * Sử dụng bitmask để kiểm tra nhanh menu nào được phép thay vì nhiều điều kiện if/else.
- * Mỗi VCU state có một tập hợp menu riêng được phép hiển thị.
- * 
- * @return Bitmask các menu được phép (có thể OR nhiều menu lại)
- */
-menu_mask_t VCU_GetAllowedDetailMenuMask(void)
-{
-	vcu_state_t state = VCU_StateGet();
-	menu_mask_t mask = 0;
-	
-	switch (state) {
-	case VCU_STATE_INIT:
-		/* INIT: Chỉ menu thông tin cơ bản */
-		mask = MENU_DETAIL_BMS_INFO | MENU_DETAIL_ALM_BMS | MENU_DETAIL_IO_INFO|
-			   MENU_DETAIL_BMS_ERR_INFO | MENU_DETAIL_CAN_INFO_2 | MENU_DETAIL_NETWORK | MENU_DETAIL_MODBUS;
-		break;
-		
-	case VCU_STATE_PHYSICAL:
-		/* WAITING & PHYSICAL: Tất cả menu trừ THROTTLE_CONTROL */
-		mask = MENU_DETAIL_CAN_INFO_1 | MENU_DETAIL_CAN_INFO_2 | MENU_DETAIL_BMS_INFO | 
-		       MENU_DETAIL_ALM_BMS | MENU_DETAIL_IO_INFO | MENU_DETAIL_BMS_BATT_ST2 | 
-		       MENU_DETAIL_BMS_ALL_TEMP | MENU_DETAIL_BMS_ERR_INFO | MENU_DETAIL_BMS_INFO_SYS | 
-		       MENU_DETAIL_BMS_SW_STA | MENU_DETAIL_BMS_CELLVOL | MENU_DETAIL_BMS_CELLVOL_2 | 
-		       MENU_DETAIL_BMS_CHG_INFO | MENU_DETAIL_NETWORK | MENU_DETAIL_MODBUS;
-		break;
-		
-	case VCU_STATE_CAN:
-		/* CAN: Tất cả menu */
-		mask = MENU_DETAIL_CAN_INFO_1 | MENU_DETAIL_CAN_INFO_2 | MENU_DETAIL_THROTTLE_CONTROL | 
-		       MENU_DETAIL_BMS_INFO | MENU_DETAIL_ALM_BMS | MENU_DETAIL_IO_INFO | MENU_DETAIL_BMS_BATT_ST2 | 
-		       MENU_DETAIL_BMS_ALL_TEMP | MENU_DETAIL_BMS_ERR_INFO | MENU_DETAIL_BMS_INFO_SYS | 
-		       MENU_DETAIL_BMS_SW_STA | MENU_DETAIL_BMS_CELLVOL | MENU_DETAIL_BMS_CELLVOL_2 | 
-		       MENU_DETAIL_BMS_CHG_INFO | MENU_DETAIL_NETWORK | MENU_DETAIL_MODBUS;
-		break;
-		
-	case VCU_STATE_CHARGE:
-		/* CHARGE: Ưu tiên menu sạc và BMS */
-		mask = MENU_DETAIL_BMS_CHG_INFO | MENU_DETAIL_BMS_INFO | MENU_DETAIL_BMS_BATT_ST2 | 
-		       MENU_DETAIL_BMS_ALL_TEMP | MENU_DETAIL_BMS_SW_STA | MENU_DETAIL_BMS_CELLVOL | 
-		       MENU_DETAIL_BMS_CELLVOL_2 | MENU_DETAIL_ALM_BMS | MENU_DETAIL_BMS_ERR_INFO | 
-		       MENU_DETAIL_BMS_INFO_SYS | MENU_DETAIL_IO_INFO | MENU_DETAIL_NETWORK | MENU_DETAIL_MODBUS;
-		break;
-		
-	case VCU_STATE_ERROR:
-		/* ERROR: Chỉ menu lỗi và thông tin cơ bản */
-		mask = MENU_DETAIL_ALM_BMS | MENU_DETAIL_BMS_ERR_INFO | MENU_DETAIL_CAN_INFO_2 | MENU_DETAIL_IO_INFO | MENU_DETAIL_NETWORK | MENU_DETAIL_MODBUS;
-		break;
-		
-	default:
-		/* Mặc định: Tất cả menu */
-		mask = 0xFFFF; /* Tất cả 16 bit */
-		break;
-	}
-	
-	return mask;
 }

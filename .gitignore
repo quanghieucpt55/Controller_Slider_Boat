@@ -1,0 +1,9 @@
+# Build output (STM32CubeIDE)
+Debug/
+Release/
+*.o
+*.d
+*.su
+*.cyclo
+*.launch
+*.bak

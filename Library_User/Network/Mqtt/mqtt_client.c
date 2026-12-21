@@ -261,13 +261,6 @@ bool Client_PublishBoat_Event(Client * c)
                         RETAIN_TOPIC_BOAT_EVENT,QoS_TOPIC_BOAT_EVENT,ID_DEVICE);
         c->ipstack->mqttwrite(c->buf_resp,*(c->len_buf_resp));
         return true;
-    } else
-    {
-    //nếu queue rỗng và ROM còn item thì load từ ROM vào queue
-        // if(IsHaveMsgInRomBoatEventLog())
-        // {
-        //     BoatEventLog_LoadFromRomToQueue();
-        // }
     }
     return false;
 }

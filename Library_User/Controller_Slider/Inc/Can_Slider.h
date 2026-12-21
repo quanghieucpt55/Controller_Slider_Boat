@@ -19,10 +19,10 @@ extern "C" {
 #define CAN_SLIDER_ID 0x00
 
 // Frame ID VCU -> Controller Slider
-#define CAN_SLIDER_VCU_ID 0x200 + CAN_SLIDER_ID
+#define CAN_SLIDER_VCU_ID (0x200u + CAN_SLIDER_ID)
 // Frmae ID Controller Slider -> VCU
-#define CAN_SLIDER_1_ID 0x180 + CAN_SLIDER_ID
-#define CAN_SLIDER_2_ID 0x280 + CAN_SLIDER_ID
+#define CAN_SLIDER_1_ID (0x180u + CAN_SLIDER_ID)
+#define CAN_SLIDER_2_ID (0x280u + CAN_SLIDER_ID)
 
 /* Các trạng thái yêu cầu từ VCU */
 typedef union {
