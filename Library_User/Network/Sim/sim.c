@@ -82,6 +82,7 @@ static uint8_t simConvQiactActiveNoIp       = 0u;
 static uint8_t simConvQiopenUrcFail         = 0u;
 
 static void Sim_PollAtResponses(void);
+static uint8_t simNoSimStreak = 0u; /* số lần liên tiếp chưa nhận lại SIM để kích CFUN=0/1 hoặc CFUN=1,1 */
 
 
 #define BUFFER_UART_SIZE 800
@@ -336,6 +337,7 @@ void Sim1_CountToStepTo(e_sim_work newCount,int newStep)
 	simStep=newStep;
 	simTimeOut=0;
 	simCount=newCount;
+    simErrorRetry=0u;
     simStepTick=HAL_GetTick();
     Sim_ResetConversation();
 }
@@ -518,6 +520,21 @@ static void Sim_PollAtResponses(void)
         else if (strncmp(start, "+CME ERROR", 10) == 0)
         {
             simConvSawCmeError = 1u;
+            if (((strncmp(start, "+CME ERROR: 1", 13) == 0) &&
+                 (start[13] >= '0') && (start[13] <= '5') &&
+                 ((start[14] == '\0') || (start[14] == ' '))) ||
+                (strstr(start, "SIM") != NULL))
+            {
+                /* Mất SIM / SIM lỗi: xóa chất lượng sóng cũ để HMI không báo sóng giả */
+                simStatus = Sim_NoSim_Status;
+                sim_signal_quanlity = 0u;
+            }
+        }
+        else if (strncmp(start, "+CPIN: NOT", 10) == 0)
+        {
+            simStatus = Sim_NoSim_Status;
+            sim_signal_quanlity = 0u;
+            simConvSawCmeError = 1u;
         }
         else if ((strcmp(start, "CLOSED") == 0) ||
                  (strncmp(start, "+QIURC: \"closed\"", 16) == 0))
@@ -691,6 +708,12 @@ void PWRKEY_On()
 
 uint8_t Sim_SignalQuanlityPercent(void)
 {
+    if ((simStatus == Sim_NoSim_Status) ||
+        (simStatus == Sim_Sleep_Status) ||
+        (sim_signal_quanlity > 100u))
+    {
+        return 0u;
+    }
     return sim_signal_quanlity;
 }
 
@@ -757,6 +780,7 @@ int Sim_PWOn(void)			// 0
             }
 			else if ((HAL_GetTick() - simStepTick) >= 3000u)
 			{
+                sim_signal_quanlity = 0u;
                 if (simRetryCount++ < 5)
                 {
                     Stepto(0x04);
@@ -862,9 +886,21 @@ int Sim_StartUp(void)			// 2
 			 NextStep();
 			else if (Wait(2))	//2								// Module don't buffer_recv_gprs or No SIM
             {
-                if(WaitAnswer("NO SIM"))
+                if(WaitAnswer("NO SIM") || simConvSawCmeError || simConvSawError || WaitAnswer("ERROR"))
                 {
-                    simStatus=Sim_NoSim_Status;
+                    simStatus=Sim_NoSim_Status; sim_signal_quanlity=0u;
+                    /* Hot-plug SIM: EC800M tắt USIM_VDD sau khi mất SIM, cần CFUN=0/1 (hoặc CFUN=1,1) để quét lại thẻ */
+                    simStepTick = HAL_GetTick();
+                    if (++simNoSimStreak >= 3u)
+                    {
+                        simNoSimStreak = 0u;
+                        Stepto(0x14);
+                    }
+                    else
+                    {
+                        Stepto(0x10);
+                    }
+                    return 0;
                 }
                 Sim1_CountToStepTo(COUNT_SIM_PWON,2);
             }
@@ -884,6 +920,7 @@ int Sim_StartUp(void)			// 2
 			else if (Wait(5))//2							// Module don't buffer_recv_gprs or No SIM
 			{
                 											// WaitAnswer("+COPS: 0")
+                sim_signal_quanlity=0u;
                 if (++simErrorRetry>=4)
                 {
                     Sim1_CountToStepTo(COUNT_SIM_PWON,2);
@@ -901,9 +938,14 @@ int Sim_StartUp(void)			// 2
             {
                 // lấy chất lượng đường truyền
                 uint8_t pos=WaitAnswer("+CSQ: ");
+                sim_signal_quanlity=0u;
                 if(pos>0)
                 {
-                    sim_signal_quanlity=(buffer_recv_gprs[pos]-'0')*10+(buffer_recv_gprs[pos+1]-'0');
+                    {
+                        uint8_t has_rssi=0u;
+                        int32_t rssi=Sim_ParseLeadingInt((const char *)&buffer_recv_gprs[pos], &has_rssi);
+                        sim_signal_quanlity=(has_rssi && (rssi>=0) && (rssi<=31)) ? (uint8_t)rssi : 99u;
+                    }
                     // quy đổi sang phần trăm
                     sim_signal_quanlity=Sim_CalculatorSignal(sim_signal_quanlity);
                 }
@@ -922,6 +964,47 @@ int Sim_StartUp(void)			// 2
 				return -2;
 			break;
 
+        case 0x10:
+            /* Chờ 2s rồi đưa EC800M về CFUN=0 để ngắt sạch phiên USIM cũ */
+            if ((HAL_GetTick() - simStepTick) >= 2000u)
+            {
+                simStepTick = HAL_GetTick();
+                GPRS_Ask("AT+CFUN=0\r\n"); /* simStep -> 0x11 */
+            }
+            break;
+        case 0x11:
+            /* CFUN=0 xong -> CFUN=1 để cấp lại USIM_VDD và quét thẻ SIM vừa cắm */
+            if (simConvSawOk || simConvSawError || simConvSawCmeError || ((HAL_GetTick() - simStepTick) >= 3000u))
+            {
+                simStepTick = HAL_GetTick();
+                GPRS_Ask("AT+CFUN=1\r\n"); /* simStep -> 0x12 */
+            }
+            break;
+        case 0x12:
+            if (simConvSawOk || simConvSawError || simConvSawCmeError || ((HAL_GetTick() - simStepTick) >= 4000u))
+            {
+                simStepTick = HAL_GetTick();
+                Stepto(0x13);
+            }
+            break;
+        case 0x13:
+            /* Chờ 1.5s cho USIM đọc xong ATR rồi hỏi lại AT+CPIN? */
+            if ((HAL_GetTick() - simStepTick) >= 1500u)
+            {
+                Stepto(0x02);
+            }
+            break;
+        case 0x14:
+            /* Dự phòng mỗi 3 chu kỳ: khởi động mềm EC800M bằng AT+CFUN=1,1 (không cắt nguồn 3V9 PD15) */
+            simStepTick = HAL_GetTick();
+            GPRS_Ask("AT+CFUN=1,1\r\n"); /* simStep -> 0x15 */
+            break;
+        case 0x15:
+            if ((HAL_GetTick() - simStepTick) >= 5500u)
+            {
+                Sim1_CountToStepTo(COUNT_SIM_PWON, 0);
+            }
+            break;
         case 14: // end set up!
             return 2;
         break;
@@ -938,7 +1021,6 @@ int Sim_SetUp(void)
     switch (simStep)
 	{
         case 0:
-            simErrorRetry=0;
             simPdpActivating=0u;
             simStepTick=HAL_GetTick();
             GPRS_Ask("AT+CGATT=1\r\n");
@@ -950,10 +1032,11 @@ int Sim_SetUp(void)
             }
             else if (simConvSawError || simConvSawCmeError || ((HAL_GetTick() - simStepTick) >= 5000u))
             {
-                if (++simErrorRetry >= 10u)
+                if (simConvSawCmeError || (++simErrorRetry >= 5u))
                 {
                     simErrorRetry = 0u;
-                    Sim1_CountToStepTo(COUNT_SIM_PWON, 0);
+                    sim_signal_quanlity = 0u;
+                    Sim1_CountToStepTo(COUNT_SIM_STARTUP, 2);
                     return 0;
                 }
                 Stepto(0);
@@ -971,7 +1054,8 @@ int Sim_SetUp(void)
             }
             else if (simConvSawError || simConvSawCmeError)
             {
-                Sim1_CountToStepTo(COUNT_SIM_PWON, 0);
+                sim_signal_quanlity = 0u;
+                Sim1_CountToStepTo(COUNT_SIM_STARTUP, 2);
                 return 0;
             }
             else if ((HAL_GetTick() - simStepTick) >= 3000u)
@@ -1283,7 +1367,8 @@ int Sim_Disconnect(void)
             }
             break;
         case 9:
-            Sim1_CountToStepTo(COUNT_SIM_SETUP, 0);
+            sim_signal_quanlity = 0u;
+            Sim1_CountToStepTo(COUNT_SIM_STARTUP, 2);
             return 1;
 		default:
 			Stepto(0);
@@ -1369,6 +1454,22 @@ void Sim_MqttDecodeMsg(void)
     {
         if(IsOnMessageMqtt())
         {
+            if (WaitAnswer("+CPIN: NOT"))
+            {
+                /* Rút SIM khi đang MQTT: module thoát Transparent Mode và báo URC */
+                simStatus = Sim_NoSim_Status;
+                sim_signal_quanlity = 0u;
+                simTransparentMode = 0u;
+                Sim1_CountToStepTo(COUNT_SIM_DISCONNECT, 0);
+                return;
+            }
+            if (WaitAnswer("NO CARRIER") || WaitAnswer("+QIURC: \"closed\""))
+            {
+                sim_signal_quanlity = 0u;
+                simTransparentMode = 0u;
+                Sim1_CountToStepTo(COUNT_SIM_DISCONNECT, 0);
+                return;
+            }
             Mqtt_DecodePacket(&c_gprs);
             Sim_ResetConversation();
         }
@@ -1474,7 +1575,7 @@ int Sim_MqttComunication(void)
 int Sim_Sleep(void)
 {
     simStatus=Sim_Sleep_Status;
-    sim_signal_quanlity=200;// chạy chế độ mạng lan , dừng sim
+    sim_signal_quanlity=0u;// SIM ngủ: không có sóng
     switch(simStep)
     {
         case 0:

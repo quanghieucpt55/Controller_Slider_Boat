@@ -30,11 +30,20 @@ int gps_rmc_feed_byte(uint8_t b);
  */
 int gps_rmc_process(void);
 
+/** Phiên bản nhận mốc thời gian đơn điệu tường minh (ms), dùng cho cả firmware và test PC. */
+int gps_rmc_process_at(uint32_t now_ms);
+
 /** Cập nhật kiểm tra mất truyền thông 5s theo tick hiện tại (ms). */
 void gps_rmc_check_timeout(uint32_t now_ms);
 
 /** Lấy gói GPS tương thích cũ (gnss_data_t). Trả 1 nếu có cập nhật mới. */
 int gps_rmc_pop(gnss_data_t *out);
+
+/** Lấy từng mẫu RMC mới (chỉ phát sinh từ câu $GPRMC/$GNRMC hợp lệ checksum, không bị GGA/GSV xen). */
+int gps_rmc_pop_sample(gps_rmc_sample_t *out);
+
+/** Đổi chuỗi tốc độ knot (RMC field 7) sang 0.01 km/h; trả 0 nếu rỗng/lỗi/tràn trước khi ép kiểu. */
+int gps_rmc_knots_to_kmh_x100(const char *knots_str, uint16_t *out_kmh_x100);
 
 /** Xoá cờ dữ liệu mới. */
 void gps_rmc_clear_new(void);

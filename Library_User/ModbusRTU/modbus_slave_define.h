@@ -100,6 +100,75 @@
 #define ADR_INPUT_SYS_SD_CSV_COUNT       143   // u16: Số bản ghi CSV định kỳ đã lưu lên thẻ SD
 #define ADR_INPUT_SYS_SD_OFFLINE_CNT     144   // u16: Số sự kiện offline đang chờ đẩy bù lên MQTT
 
+/* =======================  ĐỢT 1: khối chỉ đọc FC04 160..183 =======================
+ * Offset PDU tính từ 0 (Modbus Poll: địa chỉ 160 = 3x00161 nếu hiển thị 1-based).
+ * Tất cả đọc từ MỘT bản chụp duy nhất (Can_Slider_CaptureSnapshot) nên không xé giữa các thanh ghi.
+ * Quy ước MẤT DỮ LIỆU: 0xFFFF = chưa nhận / quá hạn / không xác định (KHÔNG phải 0).
+ * Bộ đếm bão hòa tại 0xFFFF. Giá trị là dữ liệu driver BÁO, chưa phải bằng chứng cơ khí.
+ * HMI cũ chưa đọc cờ chất lượng nên các thanh ghi cũ (3x104 chiều...) vẫn hiển thị như trước. */
+#define ADR_INPUT_D1_SNAP_SEQ_HI         160   // u16, số thứ tự bản chụp (word cao)
+#define ADR_INPUT_D1_SNAP_SEQ_LO         161   // u16, số thứ tự bản chụp (word thấp)
+#define ADR_INPUT_D1_CH180_STATE         162   // u16, 0=chưa nhận 1=hợp lệ 2=quá hạn 3=xung đột 4=nội dung sai
+#define ADR_INPUT_D1_CH180_AGE_MS        163   // u16 ms, tuổi khung 0x180+ID, 0xFFFF=chưa nhận/>65535
+#define ADR_INPUT_D1_CH280_STATE         164   // u16, như trên cho 0x280+ID
+#define ADR_INPUT_D1_CH280_AGE_MS        165   // u16 ms, tuổi khung 0x280+ID
+#define ADR_INPUT_D1_QUALITY_FLAGS       166   // u16 bitmask SLIDER_QF_* (xem Can_Slider.h)
+#define ADR_INPUT_D1_THR_RAW             167   // u16, ga THÔ 0..255 (KHÔNG phải %), 0xFFFF=mất/không xác định
+#define ADR_INPUT_D1_THR_LAST_GOOD       168   // u16, ga thô của mẫu tốt gần nhất, 0xFFFF=chưa có
+#define ADR_INPUT_D1_DIR_STATE           169   // u16, 0=N 1=Tiến 2=Lùi 3=Xung đột(1,1) 4=Ngoài miền 0xFFFF=Mất
+#define ADR_INPUT_D1_RAW_FWD_REV         170   // u16, (forward<<8)|reverse thô; chỉ có nghĩa khi QF bit0=1
+#define ADR_INPUT_D1_BRAKE_FB_STATE      171   // u16, Brake driver báo J2.24: 0=hết yêu cầu 1=yêu cầu khóa 2=ngoài miền 0xFFFF=mất
+#define ADR_INPUT_D1_VCU_CMD_STATUS      172   // u16, LỆNH VCU: b0 YPC b1 contactor b2 disable_motor b3 KSI b4 N1 b5 N2 b6 interlock ga, b8-10 vcu_state, b12-13 ngữ cảnh nguồn
+#define ADR_INPUT_D1_DRV_RAW_ERR         173   // u16, mã lỗi thô d[7] của driver, 0xFFFF=mất
+#define ADR_INPUT_D1_DRV_ERR_CLASS       174   // u16, 0=không lỗi 1=lỗi đã biết 2=MÃ LẠ 0xFFFF=mất
+#define ADR_INPUT_D1_PAIR_SKEW_MS        175   // u16 ms, lệch thời điểm giữa 0x180 và 0x280, 0xFFFF=không đủ hai nguồn
+#define ADR_INPUT_D1_CH180_VALID_CNT     176   // u16, số khung 0x180 hợp lệ (bão hòa)
+#define ADR_INPUT_D1_CH280_VALID_CNT     177   // u16, số khung 0x280 hợp lệ (bão hòa)
+#define ADR_INPUT_D1_RX_REJECT_CNT       178   // u16, tổng khung bị loại (bus/IDE/RTR/ID/DLC/HAL)
+#define ADR_INPUT_D1_CONTENT_ERR_CNT     179   // u16, số khung sai nội dung (ngoài miền, xung đột, mã lỗi lạ)
+#define ADR_INPUT_D1_CH180_PERIOD_MS     180   // u16 ms, chu kỳ khung 0x180 gần nhất, 0xFFFF=chưa đủ 2 khung
+#define ADR_INPUT_D1_CH280_PERIOD_MS     181   // u16 ms, chu kỳ khung 0x280 gần nhất
+#define ADR_INPUT_D1_EVT_SEQ_LO          182   // u16, số thứ tự sự kiện chẩn đoán mới nhất (word thấp)
+#define ADR_INPUT_D1_TRACE_COUNT         183   // u16, bit0-14 số mẫu trace, bit15 = đã đóng băng sau sự cố
+#define ADR_INPUT_D1_FIRST               ADR_INPUT_D1_SNAP_SEQ_HI
+#define ADR_INPUT_D1_LAST                ADR_INPUT_D1_TRACE_COUNT
+
+/* =======================  HÀNH TRÌNH GPS (FC04 200..227) =======================
+ * Offset PDU tính từ 0 (28 thanh ghi liên tiếp -> đọc trọn trong 1 khung FC04).
+ * Toàn bộ lấy từ MỘT bản chụp nhất quán (TripManager_CaptureSnapshot).
+ * Các giá trị 32 bit (u32/s32) dùng thứ tự word CAO trước (_HI ở địa chỉ nhỏ, _LO ở địa chỉ lớn),
+ * đồng bộ với ADR_INPUT_GPS_LAT_HI/LO (131..134) và ADR_INPUT_D1_SNAP_SEQ_HI/LO (160..161). */
+#define ADR_INPUT_TRIP_SNAP_SEQ_HI       200   // u32 HI, số thứ tự bản chụp hành trình
+#define ADR_INPUT_TRIP_SNAP_SEQ_LO       201   // u32 LO
+#define ADR_INPUT_TRIP_ID_HI             202   // u32 HI, mã chuyến hiện tại (0 = chưa có chuyến)
+#define ADR_INPUT_TRIP_ID_LO             203   // u32 LO
+#define ADR_INPUT_TRIP_STATE             204   // u16: 0=IDLE, 1=CONFIRMING_START, 2=ACTIVE_MOVING, 3=ACTIVE_PAUSED
+#define ADR_INPUT_TRIP_MOTION_STATE      205   // u16: 0=STATIONARY, 1=CONFIRMING_MOVE, 2=MOVING, 3=CONFIRMING_STOP, 4=GPS_LOST
+#define ADR_INPUT_TRIP_GPS_QUALITY       206   // u16: 0=NO_DATA, 1=NO_FIX, 2=BAD_SAMPLE, 3=FIX_OK
+#define ADR_INPUT_TRIP_FLAGS             207   // u16 bitmask TRIP_FLAG_* (xem trip_manager.h)
+#define ADR_INPUT_TRIP_DIST_M_HI         208   // u32 HI, ĐÃ ĐI (m)
+#define ADR_INPUT_TRIP_DIST_M_LO         209   // u32 LO
+#define ADR_INPUT_TRIP_DIST_START_M_HI   210   // u32 HI, CÁCH ĐIỂM XUẤT PHÁT (m), 0xFFFFFFFF nếu cờ bit1=0
+#define ADR_INPUT_TRIP_DIST_START_M_LO   211   // u32 LO
+#define ADR_INPUT_TRIP_DURATION_S_HI     212   // u32 HI, THỜI GIAN CHUYẾN (s)
+#define ADR_INPUT_TRIP_DURATION_S_LO     213   // u32 LO
+#define ADR_INPUT_TRIP_MOVING_S_HI       214   // u32 HI, thời gian thực sự di chuyển (s)
+#define ADR_INPUT_TRIP_MOVING_S_LO       215   // u32 LO
+#define ADR_INPUT_TRIP_START_LAT_HI      216   // s32 HI, vĩ độ điểm xuất phát (độ * 1e7)
+#define ADR_INPUT_TRIP_START_LAT_LO      217   // s32 LO
+#define ADR_INPUT_TRIP_START_LON_HI      218   // s32 HI, kinh độ điểm xuất phát (độ * 1e7)
+#define ADR_INPUT_TRIP_START_LON_LO      219   // s32 LO
+#define ADR_INPUT_TRIP_SOG_FILT          220   // u16, SOG đã lọc (0.01 km/h), 0xFFFF = chưa sẵn/mất GPS
+#define ADR_INPUT_TRIP_LAST_ID_HI        221   // u32 HI, mã chuyến trước gần nhất (0 = chưa có)
+#define ADR_INPUT_TRIP_LAST_ID_LO        222   // u32 LO
+#define ADR_INPUT_TRIP_LAST_DIST_M_HI    223   // u32 HI, quãng đường chuyến trước (m)
+#define ADR_INPUT_TRIP_LAST_DIST_M_LO    224   // u32 LO
+#define ADR_INPUT_TRIP_LAST_DUR_S_HI     225   // u32 HI, thời gian chuyến trước (s)
+#define ADR_INPUT_TRIP_LAST_DUR_S_LO     226   // u32 LO
+#define ADR_INPUT_TRIP_LAST_END_REASON   227   // u16: 0=NONE, 1=IGN_OFF, 2=POWER_LOSS_INTERRUPTED
+#define ADR_INPUT_TRIP_FIRST             ADR_INPUT_TRIP_SNAP_SEQ_HI
+#define ADR_INPUT_TRIP_LAST              ADR_INPUT_TRIP_LAST_END_REASON
+
 // =======================  Holding registers (4X) ================== //
 #define ADR_HOLD_DRIVER_TEMP_HIGH_C      150   // 4x150, ngưỡng nhiệt controller cao
 #define ADR_HOLD_MOTOR_TEMP_HIGH_C       151   // 4x151, ngưỡng nhiệt motor cao

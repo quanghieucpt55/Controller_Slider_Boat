@@ -93,6 +93,35 @@ typedef struct
     uint8_t  legacy_state;    /* 0..3 tương thích gpsData.state */
 } gnss_diag_info_t;
 
+/**
+ * Mẫu bản tin $GPRMC / $GNRMC đã tách tường minh cờ hợp lệ của từng trường
+ * (giữ nguyên dữ liệu thô, tách riêng khỏi lớp lọc hành trình).
+ */
+typedef struct
+{
+    uint32_t rmc_seq;         /* Số thứ tự tăng đơn điệu mỗi câu RMC hợp lệ checksum */
+    uint32_t rx_tick_ms;      /* Mốc thời gian đơn điệu (HAL_GetTick) khi xử lý câu RMC */
+    uint8_t  status_a;        /* 1 nếu trường status == 'A', 0 nếu 'V'/khác */
+    uint8_t  mode_char;       /* Ký tự mode NMEA 2.3+ ('A','D','E','N', hoặc 0 nếu không có) */
+    uint8_t  fix_valid;       /* 1 nếu status=='A' && mode!='N' && coord_valid */
+    uint8_t  coord_valid;     /* 1 nếu lat/lon & N/S/E/W hợp lệ (tọa độ 0 vẫn hợp lệ nếu câu A hợp lệ) */
+    uint8_t  sog_valid;       /* 1 nếu trường SOG có mặt và parse hợp lệ (trống/lỗi => 0, KHÔNG coi là dừng) */
+    uint8_t  cog_valid;       /* 1 nếu trường COG có mặt và parse hợp lệ */
+    uint8_t  utc_time_valid;  /* 1 nếu giờ UTC HHMMSS[.sss] hợp lệ */
+    uint8_t  utc_date_valid;  /* 1 nếu ngày UTC DDMMYY hợp lệ theo lịch */
+    int32_t  lat_1e7;         /* Vĩ độ * 1e7 (N dương, S âm) */
+    int32_t  lon_1e7;         /* Kinh độ * 1e7 (E dương, W âm) */
+    uint16_t sog_kmh_x100;    /* Vận tốc mặt đất SOG thô (0.01 km/h), chỉ có nghĩa khi sog_valid=1 */
+    uint16_t cog_deg_x100;    /* Hướng di chuyển COG thô (0.01 độ), chỉ có nghĩa khi cog_valid=1 */
+    uint16_t utc_year;        /* Năm UTC (2000..2099) */
+    uint8_t  utc_month;       /* Tháng UTC (1..12) */
+    uint8_t  utc_day;         /* Ngày UTC (1..31) */
+    uint8_t  utc_hour;        /* Giờ UTC (0..23) */
+    uint8_t  utc_minute;      /* Phút UTC (0..59) */
+    uint8_t  utc_second;      /* Giây UTC (0..59) */
+    uint16_t utc_ms;          /* Phần lẻ mili giây (0..999) nếu câu RMC có .sss */
+} gps_rmc_sample_t;
+
 #ifdef __cplusplus
 }
 #endif

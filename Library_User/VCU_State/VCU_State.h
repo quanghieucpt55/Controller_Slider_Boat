@@ -116,6 +116,7 @@ const char *VCU_StateToString(vcu_state_t state);
 bool VCU_HasCriticalFaultActive(void);
 bool VCU_HasSystemFaultActive(void);
 bool VCU_IsManualMotorControlAllowed(void);
+void VCU_FillObsInput(Can_Slider_VcuObsInput_t *out); /* ĐỢT 1: chỉ đọc, phục vụ quan sát */
 
 #ifdef __cplusplus
 }

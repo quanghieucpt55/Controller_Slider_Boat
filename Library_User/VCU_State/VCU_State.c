@@ -161,8 +161,12 @@ static void VCU_ApplyDriverFaultOverride(void)
 {
 	const driver_fault_thresholds_t *driver_thr = DriverFaultConfig_Get();
 
-	/* KSI OFF hoặc chưa có dữ liệu điện áp driver hợp lệ */
-	if ((!vcu_ctx.inputs.KSI) || (can_slider.slider_2.battery_voltage <= 0.0f)) {
+	/* KSI OFF, chưa đóng contactor (Nấc 1: Driver chưa có điện DC) hoặc chưa có dữ liệu điện áp hợp lệ */
+	if ((!vcu_ctx.inputs.KSI) ||
+#ifdef VCU_MULTI_LEVEL_IGNITION
+		(!vcu_ctx.outputs.contactor_on) ||
+#endif
+		(can_slider.slider_2.battery_voltage <= 0.0f)) {
 		can_slider.effective_raw_err_code = can_slider.raw_err_code;
 		can_slider.effective_error_code = can_slider.slider_1.error_code;
 		can_slider.effective_warning_code = 0u;
@@ -272,7 +276,7 @@ void VCU_StateTask(void)
 
 	//  if (HAL_GetTick() - send_time > 500) {
 	// 	send_time = HAL_GetTick();
-	// 	Can_Vcu_Send_Slider(&hcan2);
+	// 	Can_Vcu_Send_Slider(&hcan1); /* Driver trên CAN1 — GIỮ TẮT theo kiến trúc hiện hữu */
 	//  }
 
 	/* Xử lý logic của trạng thái hiện tại để quyết định trạng thái tiếp theo */
@@ -385,6 +389,30 @@ bool VCU_IsManualMotorControlAllowed(void)
 
 	return (vcu_state == VCU_STATE_PHYSICAL) ||
 		   ((vcu_state == VCU_STATE_ERROR) && vcu_ctx.system_fault_active);
+}
+
+/**
+ * @brief ĐỢT 1 — sao chép trạng thái VCU cho lớp quan sát (CHỈ ĐỌC, không đổi điều khiển).
+ *        date_time/time_synced do nơi gọi điền nếu cần.
+ */
+void VCU_FillObsInput(Can_Slider_VcuObsInput_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->ksi_active = vcu_ctx.inputs.KSI;
+#ifdef VCU_MULTI_LEVEL_IGNITION
+	out->ign_level1_active = vcu_ctx.level1_active;
+	out->ign_level2_active = vcu_ctx.level2_active;
+#endif
+	out->cmd_ypc_on = vcu_ctx.outputs.ypc_on;
+	out->cmd_contactor_on = vcu_ctx.outputs.contactor_on;
+	out->cmd_disable_motor = vcu_ctx.outputs.disable_motor;
+	out->accel_safety_interlock = vcu_ctx.accel_safety_interlock_active;
+	out->vcu_state = (uint8_t)vcu_state;
+	out->contactor_on_tick = vcu_ctx.contactor_on_tick;
+	out->startup_grace_ms = DRIVER_STARTUP_GRACE_MS;
 }
 
 static void VCU_UpdateInputs(void) {

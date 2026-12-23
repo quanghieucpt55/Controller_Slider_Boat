@@ -33,7 +33,7 @@
 #define WRITE_GENERAL_REFEREN 21
 
 #define HOLDING_REG_SIZE 200
-#define SIZE_INPUT_REG 160
+#define SIZE_INPUT_REG 232   /* 0..159 cũ + 160..183 ĐỢT 1 + 184..199 dự phòng + 200..227 Hành trình GPS */
 #define COIL_REG_SIZE 100
 
 #define SLAVER_ADDRESS 1

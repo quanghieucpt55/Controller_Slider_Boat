@@ -59,6 +59,7 @@ static uint16_t           s_csv_write_cnt = 0u;
 static uint16_t           s_evt_write_cnt = 0u;
 static sd_evt_q_hdr_t     s_q_hdr = {0};
 static uint8_t            s_q_hdr_loaded = 0u;
+static uint8_t            s_trip_io_done = 0u;
 
 /* Ring buffer RAM cho EVENTS.CSV */
 static sd_csv_evt_item_t  s_csv_evt_ring[EVT_CSV_RING_SIZE];
@@ -78,6 +79,11 @@ static const char * const k_telem_csv_header =
 static const char * const k_event_csv_header =
     "DateTime,Uptime_s,Event_Code,Event_Name,Value_Dec,Value_Hex\r\n";
 
+static const char * const k_trip_csv_header =
+    "TripID,EndReason,StartTime,StartTimeQ,EndTime,EndTimeQ,"
+    "StartLat,StartLon,LastLat,LastLon,LastPosUptime_s,"
+    "Dist_m,Duration_s,Moving_s,GpsLost_s,Flags_Hex\r\n";
+
 static const char *sd_event_name(e_event_log_t ev)
 {
     switch (ev) {
@@ -89,6 +95,16 @@ static const char *sd_event_name(e_event_log_t ev)
     case Motor_Status:        return "MOTOR_ENABLE";
     case ChStatus_GPS:        return "GPS_STATE";
     case ChState_VCU:         return "VCU_STATE";
+    case Evt_Can180_Lost:        return "CAN180_LOST";
+    case Evt_Can180_Recovered:   return "CAN180_RECOVERED";
+    case Evt_Can280_Lost:        return "CAN280_LOST";
+    case Evt_Can280_Recovered:   return "CAN280_RECOVERED";
+    case Evt_Driver_DirConflict: return "DRV_DIR_CONFLICT";
+    case Evt_Driver_RawErrUnknown: return "DRV_ERR_UNKNOWN";
+    case Evt_Driver_BrakeFb:     return "DRV_BRAKE_FB";
+    case Evt_Driver_DirInvalid:  return "DRV_DIR_INVALID";
+    case Evt_Driver_RawErrChg:   return "DRV_ERR_CHG";
+    case Evt_Vcu_RelayCmd:       return "VCU_RELAY_CMD";
     default:                  return "UNKNOWN_EVT";
     }
 }
@@ -486,6 +502,160 @@ void SDLogger_GetDiag(sd_logger_diag_t *out)
     out->offline_pending = (uint16_t)total_pending;
 }
 
+/* ====================== Lưu trữ bền vững cho TripManager ====================== */
+
+static const char *sd_trip_end_reason_name(uint16_t reason)
+{
+    switch (reason) {
+    case TRIP_END_IGN_OFF:                return "IGN_OFF";
+    case TRIP_END_POWER_LOSS_INTERRUPTED: return "POWER_LOSS_INTERRUPTED";
+    default:                              return "NONE";
+    }
+}
+
+static void sd_format_dt6(char *out, size_t out_sz, const uint8_t dt[6], uint8_t synced, uint32_t up_s)
+{
+    if (synced != 0u) {
+        (void)snprintf(out, out_sz, "20%02u-%02u-%02u %02u:%02u:%02u",
+                       (unsigned)(dt[0] % 100u),
+                       (unsigned)dt[1],
+                       (unsigned)dt[2],
+                       (unsigned)dt[3],
+                       (unsigned)dt[4],
+                       (unsigned)dt[5]);
+    } else {
+        (void)snprintf(out, out_sz, "UPTIME_%06lus", (unsigned long)up_s);
+    }
+}
+
+static void sd_format_coord_1e7(char *out, size_t out_sz, int32_t deg_1e7)
+{
+    bool neg = (deg_1e7 < 0);
+    uint32_t abs_v = (uint32_t)(neg ? -(int64_t)deg_1e7 : (int64_t)deg_1e7);
+    (void)snprintf(out, out_sz, "%s%lu.%07lu",
+                   neg ? "-" : "",
+                   (unsigned long)(abs_v / 10000000UL),
+                   (unsigned long)(abs_v % 10000000UL));
+}
+
+static bool sd_trip_is_card_present(void *ctx)
+{
+    (void)ctx;
+    return SDCard_IsReadyForFs() || SDCard_IsBusy();
+}
+
+static bool sd_trip_is_ready(void *ctx)
+{
+    (void)ctx;
+    return (s_mount_state == SD_LOG_STATE_MOUNTED_OK);
+}
+
+static bool sd_trip_read_slot(void *ctx, uint8_t slot_idx, trip_persist_record_t *out)
+{
+    (void)ctx;
+    if ((out == NULL) || (slot_idx >= 2u) || (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
+    }
+
+    s_trip_io_done = 1u;
+    FIL fil;
+    UINT br = 0u;
+    if (f_open(&fil, "TRIP_CHK.BIN", FA_READ) != FR_OK) {
+        return false;
+    }
+
+    DWORD offset = (DWORD)slot_idx * (DWORD)sizeof(trip_persist_record_t);
+    bool ok = false;
+    if ((f_lseek(&fil, offset) == FR_OK) &&
+        (f_read(&fil, out, (UINT)sizeof(*out), &br) == FR_OK) &&
+        (br == (UINT)sizeof(*out))) {
+        ok = true;
+    }
+    (void)f_close(&fil);
+    return ok;
+}
+
+static bool sd_trip_write_slot(void *ctx, uint8_t slot_idx, const trip_persist_record_t *rec)
+{
+    (void)ctx;
+    if ((rec == NULL) || (slot_idx >= 2u) || (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
+    }
+
+    s_trip_io_done = 1u;
+    FIL fil;
+    UINT bw = 0u;
+    if (f_open(&fil, "TRIP_CHK.BIN", FA_OPEN_ALWAYS | FA_WRITE | FA_READ) != FR_OK) {
+        return false;
+    }
+
+    DWORD offset = (DWORD)slot_idx * (DWORD)sizeof(trip_persist_record_t);
+    if ((f_lseek(&fil, offset) != FR_OK) ||
+        (f_write(&fil, rec, (UINT)sizeof(*rec), &bw) != FR_OK) ||
+        (bw != (UINT)sizeof(*rec))) {
+        (void)f_close(&fil);
+        return false;
+    }
+
+    if (f_close(&fil) != FR_OK) {
+        return false;
+    }
+
+    SDCard_NotifyFsWriteOk();
+    return true;
+}
+
+static bool sd_trip_append_csv(void *ctx, const trip_persist_record_t *rec)
+{
+    (void)ctx;
+    if ((rec == NULL) || (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
+    }
+
+    s_trip_io_done = 1u;
+    char st_str[24], en_str[24];
+    char slat[18], slon[18], llat[18], llon[18];
+    sd_format_dt6(st_str, sizeof(st_str), rec->start_dt, rec->start_time_quality, rec->start_uptime_s);
+    sd_format_dt6(en_str, sizeof(en_str), rec->end_dt, rec->end_time_quality, rec->end_uptime_s);
+    sd_format_coord_1e7(slat, sizeof(slat), rec->start_lat_1e7);
+    sd_format_coord_1e7(slon, sizeof(slon), rec->start_lon_1e7);
+    sd_format_coord_1e7(llat, sizeof(llat), rec->last_lat_1e7);
+    sd_format_coord_1e7(llon, sizeof(llon), rec->last_lon_1e7);
+
+    char line[256];
+    (void)snprintf(line, sizeof(line),
+                   "%lu,%s,%s,%u,%s,%u,%s,%s,%s,%s,%lu,%lu,%lu,%lu,%lu,0x%04X\r\n",
+                   (unsigned long)rec->trip_id,
+                   sd_trip_end_reason_name(rec->end_reason),
+                   st_str,
+                   (unsigned)rec->start_time_quality,
+                   en_str,
+                   (unsigned)rec->end_time_quality,
+                   slat, slon, llat, llon,
+                   (unsigned long)rec->last_pos_uptime_s,
+                   (unsigned long)rec->dist_m,
+                   (unsigned long)rec->duration_s,
+                   (unsigned long)rec->moving_s,
+                   (unsigned long)rec->gps_lost_s,
+                   (unsigned)rec->flags);
+
+    return sd_append_line_to_file("TRIPS.CSV", k_trip_csv_header, line);
+}
+
+static const trip_storage_ops_t s_sd_trip_storage_ops = {
+    .is_card_present = sd_trip_is_card_present,
+    .is_ready        = sd_trip_is_ready,
+    .read_slot       = sd_trip_read_slot,
+    .write_slot      = sd_trip_write_slot,
+    .append_trip_csv = sd_trip_append_csv,
+    .ctx             = NULL
+};
+
+const trip_storage_ops_t *SDLogger_GetTripStorageOps(void)
+{
+    return &s_sd_trip_storage_ops;
+}
+
 void SDLogger_Task(void)
 {
     const uint32_t now = HAL_GetTick();
@@ -564,6 +734,13 @@ void SDLogger_Task(void)
             s_mount_state      = SD_LOG_STATE_FS_ERROR;
             s_mount_retry_tick = now;
         }
+        return;
+    }
+
+    /* Ưu tiên 2.5: Phục hồi / lưu checkpoint / lưu lịch sử chuyến đi (tối đa 1 thao tác file/nhịp) */
+    s_trip_io_done = 0u;
+    TripManager_ServiceStorage(now);
+    if (s_trip_io_done != 0u) {
         return;
     }
 

@@ -43,6 +43,10 @@ const quanlity_sim_table_t table_quanlity_sim[]=
 
 int32_t Sim_CalculatorSignal(uint8_t signal)
 {
+        if (signal > 31u)
+    {
+        return 0; /* 99 = không xác định, >31 không hợp lệ */
+    }
     for(uint8_t i=0;i<TABLE_SIGNAL_QUANLITY_SIZE-1;i++)
     {
         quanlity_sim_table_t first=table_quanlity_sim[i];

@@ -13,6 +13,7 @@
 #include "gnss_uart_dma.h"
 #include "sdcard_spi.h"
 #include "sd_logger.h"
+#include "trip_manager.h"
 
 static inline uint16_t u16_clamp_u32(uint32_t v)
 {
@@ -174,6 +175,77 @@ static void Modbus_HandleDriverThresholdHoldingWrite(uint16_t start, uint16_t qt
     }
 }
 
+/* ĐỢT 1: ánh xạ bản chụp -> FC04 160..183 (chỉ đọc). 0xFFFF = mất / không xác định. */
+static uint16_t d1_sat32(uint32_t v)
+{
+    return (v > 0xFFFFu) ? 0xFFFFu : (uint16_t)v;
+}
+
+static void Modbus_MapDot1Regs(const Can_Slider_Snapshot_t *s)
+{
+    const bool fresh180 = (s->quality_flags & SLIDER_QF_CH180_FRESH) != 0u;
+
+    inputReg[ADR_INPUT_D1_SNAP_SEQ_HI]     = (uint16_t)(s->snapshot_seq >> 16);
+    inputReg[ADR_INPUT_D1_SNAP_SEQ_LO]     = (uint16_t)(s->snapshot_seq & 0xFFFFu);
+    inputReg[ADR_INPUT_D1_CH180_STATE]     = s->ch180_state;
+    inputReg[ADR_INPUT_D1_CH180_AGE_MS]    = s->age_180_ms;
+    inputReg[ADR_INPUT_D1_CH280_STATE]     = s->ch280_state;
+    inputReg[ADR_INPUT_D1_CH280_AGE_MS]    = s->age_280_ms;
+    inputReg[ADR_INPUT_D1_QUALITY_FLAGS]   = s->quality_flags;
+    inputReg[ADR_INPUT_D1_THR_RAW]         = s->thr_raw_report;
+    inputReg[ADR_INPUT_D1_THR_LAST_GOOD]   = s->thr_last_good;
+    inputReg[ADR_INPUT_D1_DIR_STATE]       = s->dir_state;
+    inputReg[ADR_INPUT_D1_RAW_FWD_REV]     = fresh180
+                                             ? (uint16_t)(((uint16_t)s->raw_forward << 8) | s->raw_reverse)
+                                             : 0xFFFFu;
+    inputReg[ADR_INPUT_D1_BRAKE_FB_STATE]  = s->brake_state;
+    inputReg[ADR_INPUT_D1_VCU_CMD_STATUS]  = s->vcu_cmd_status_word;
+    inputReg[ADR_INPUT_D1_DRV_RAW_ERR]     = fresh180 ? (uint16_t)s->raw_err_code : 0xFFFFu;
+    inputReg[ADR_INPUT_D1_DRV_ERR_CLASS]   = s->drv_err_class;
+    inputReg[ADR_INPUT_D1_PAIR_SKEW_MS]    = s->pair_skew_ms;
+    inputReg[ADR_INPUT_D1_CH180_VALID_CNT] = d1_sat32(s->ch180_valid_cnt);
+    inputReg[ADR_INPUT_D1_CH280_VALID_CNT] = d1_sat32(s->ch280_valid_cnt);
+    inputReg[ADR_INPUT_D1_RX_REJECT_CNT]   = d1_sat32(s->rx_rejected_total);
+    inputReg[ADR_INPUT_D1_CONTENT_ERR_CNT] = d1_sat32(s->content_err_total);
+    inputReg[ADR_INPUT_D1_CH180_PERIOD_MS] = d1_sat32(s->ch180_period_ms);
+    inputReg[ADR_INPUT_D1_CH280_PERIOD_MS] = d1_sat32(s->ch280_period_ms);
+    inputReg[ADR_INPUT_D1_EVT_SEQ_LO]      = (uint16_t)(s->evt_seq & 0xFFFFu);
+    inputReg[ADR_INPUT_D1_TRACE_COUNT]     = (uint16_t)((s->trace_count & 0x7FFFu) |
+                                                       (s->trace_frozen ? 0x8000u : 0u));
+}
+
+static void Modbus_MapTripRegs(const trip_snapshot_t *t)
+{
+    inputReg[ADR_INPUT_TRIP_SNAP_SEQ_HI]     = (uint16_t)(t->snapshot_seq >> 16);
+    inputReg[ADR_INPUT_TRIP_SNAP_SEQ_LO]     = (uint16_t)(t->snapshot_seq & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_ID_HI]           = (uint16_t)(t->trip_id >> 16);
+    inputReg[ADR_INPUT_TRIP_ID_LO]           = (uint16_t)(t->trip_id & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_STATE]           = t->trip_state;
+    inputReg[ADR_INPUT_TRIP_MOTION_STATE]    = t->motion_state;
+    inputReg[ADR_INPUT_TRIP_GPS_QUALITY]     = t->gps_quality;
+    inputReg[ADR_INPUT_TRIP_FLAGS]           = t->flags;
+    inputReg[ADR_INPUT_TRIP_DIST_M_HI]       = (uint16_t)(t->dist_m >> 16);
+    inputReg[ADR_INPUT_TRIP_DIST_M_LO]       = (uint16_t)(t->dist_m & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_DIST_START_M_HI] = (uint16_t)(t->dist_from_start_m >> 16);
+    inputReg[ADR_INPUT_TRIP_DIST_START_M_LO] = (uint16_t)(t->dist_from_start_m & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_DURATION_S_HI]   = (uint16_t)(t->duration_s >> 16);
+    inputReg[ADR_INPUT_TRIP_DURATION_S_LO]   = (uint16_t)(t->duration_s & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_MOVING_S_HI]     = (uint16_t)(t->moving_s >> 16);
+    inputReg[ADR_INPUT_TRIP_MOVING_S_LO]     = (uint16_t)(t->moving_s & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_START_LAT_HI]    = (uint16_t)((uint32_t)t->start_lat_1e7 >> 16);
+    inputReg[ADR_INPUT_TRIP_START_LAT_LO]    = (uint16_t)((uint32_t)t->start_lat_1e7 & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_START_LON_HI]    = (uint16_t)((uint32_t)t->start_lon_1e7 >> 16);
+    inputReg[ADR_INPUT_TRIP_START_LON_LO]    = (uint16_t)((uint32_t)t->start_lon_1e7 & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_SOG_FILT]        = t->sog_filt_kmh_x100;
+    inputReg[ADR_INPUT_TRIP_LAST_ID_HI]      = (uint16_t)(t->last_trip_id >> 16);
+    inputReg[ADR_INPUT_TRIP_LAST_ID_LO]      = (uint16_t)(t->last_trip_id & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_LAST_DIST_M_HI]  = (uint16_t)(t->last_dist_m >> 16);
+    inputReg[ADR_INPUT_TRIP_LAST_DIST_M_LO]  = (uint16_t)(t->last_dist_m & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_LAST_DUR_S_HI]   = (uint16_t)(t->last_duration_s >> 16);
+    inputReg[ADR_INPUT_TRIP_LAST_DUR_S_LO]   = (uint16_t)(t->last_duration_s & 0xFFFFu);
+    inputReg[ADR_INPUT_TRIP_LAST_END_REASON] = t->last_end_reason;
+}
+
 static void Modbus_MapInputRegs(void)
 {
     const uint32_t driver_error_mask = can_slider.effective_error_code;
@@ -314,6 +386,23 @@ static void Modbus_MapInputRegs(void)
         else
             inputReg[ADR_INPUT_DRIVER_FAULT] = 0u;
     }
+
+    /* ĐỢT 1: khối chỉ đọc 160..183 — đọc MỘT bản chụp duy nhất để không xé giữa các thanh ghi */
+    {
+        Can_Slider_VcuObsInput_t vcu_obs;
+        Can_Slider_Snapshot_t snap;
+        VCU_FillObsInput(&vcu_obs);
+        Can_Slider_UpdateVcuObsContext(&vcu_obs);
+        Can_Slider_CaptureSnapshot(&snap);
+        Modbus_MapDot1Regs(&snap);
+    }
+
+    /* Hành trình GPS: khối chỉ đọc FC04 200..227 — đọc từ MỘT bản chụp nhất quán */
+    {
+        trip_snapshot_t trip_snap;
+        TripManager_CaptureSnapshot(&trip_snap);
+        Modbus_MapTripRegs(&trip_snap);
+    }
 }
 
 static void Modbus_MapCoils(void)
@@ -366,7 +455,15 @@ static void Modbus_MapCoils(void)
     coils[ADR_COIL_DRIVER_ACCEL_FAULT]       = ((can_slider.effective_raw_err_code == ACCELERATOR_FAULT) 
     && !vcu_ctx.accel_safety_interlock_active) ? 0x01 : 0x00; // Lỗi chân ga
     /* Interlock nhả ga */
-    coils[ADR_COIL_DRIVER_ACCEL_SAFETY_INTERLOCK] = (vcu_ctx.inputs.init_completed && vcu_ctx.accel_safety_interlock_active) ? 0x01 : 0x00;
+    /* Interlock ga/cần số khi khởi động: báo ngay khi đang ở Nấc 2 (không phụ thuộc init_completed,
+     * vì init_completed chỉ lên true SAU khi interlock đã được gỡ). */
+#ifdef VCU_MULTI_LEVEL_IGNITION
+    coils[ADR_COIL_DRIVER_ACCEL_SAFETY_INTERLOCK] =
+        ((vcu_ctx.inputs.ignition_level == IGNITION_LEVEL_2) && vcu_ctx.accel_safety_interlock_active) ? 0x01 : 0x00;
+#else
+    coils[ADR_COIL_DRIVER_ACCEL_SAFETY_INTERLOCK] =
+        (vcu_ctx.inputs.KSI && vcu_ctx.accel_safety_interlock_active) ? 0x01 : 0x00;
+#endif
     coils[ADR_COIL_DRIVER_ACCELERATE_CHARGE] = vcu_ctx.accel_charge ? 0x01 : 0x00;
     coils[ADR_COIL_DRIVER_ACCELERATE_ERROR] = vcu_ctx.accel_error ? 0x01 : 0x00;
     coils[ADR_COIL_DRIVER_ACCELERATE_INIT] = vcu_ctx.accel_init ? 0x01 : 0x00;

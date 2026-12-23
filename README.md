@@ -39,7 +39,7 @@ Tài liệu kỹ thuật của firmware chính thức điều khiển & giám s�
 
 - `Core/`: Khởi tạo xung nhịp 168 MHz, GPIO an toàn relay, CAN1/CAN2, USART2/3/6, I2C1, TIM2, IWDG (~3.74s), RTC DS1302 và vòng lặp điều phối non-blocking.
 - `Library_User/VCU_State/` & `DriverFaultConfig/`: Máy trạng thái điều khiển thuyền (`INIT`, `CAN`, `PHYSICAL`, `CHARGE`, `ERROR`), bảo vệ interlock chân ga, điều khiển Contactor/Motor và quản lý ngưỡng cảnh báo/lỗi lưu EEPROM.
-- `Library_User/BMS_Jihong/` & `Controller_Slider/`: Giải mã CAN1 BMS Jikong và giao tiếp CAN2 Driver động cơ.
+- `Library_User/BMS_Jihong/` & `Controller_Slider/`: Giải mã **CAN2** BMS Jikong (`PB5/PB6`, FIFO1) và giao tiếp **CAN1** Driver động cơ (`PD0/PD1`, FIFO0). Lớp quan sát/chẩn đoán Driver (Đợt 1) xem [Docs/DOT1_CAN_SLIDER_MODBUS_TEST_GUIDE.md](Docs/DOT1_CAN_SLIDER_MODBUS_TEST_GUIDE.md).
 - `Library_User/ADS1115/` & `IMD/`: Đo giám sát cách điện DC non-blocking qua ADC ADS1115.
 - `Library_User/Network/`:
   - Kết nối 4G TCP Transparent Mode & MQTT tới `battery.dgt-iot.com.vn:19030` (`ID_DEVICE = 1000000`).
@@ -70,3 +70,7 @@ Bên cạnh bảng thanh ghi HMI tiêu chuẩn (Input Registers `0..136`, Holdin
 | `142` | `ADR_INPUT_SYS_SD_STATUS` | `0`: Chưa cắm thẻ \| **`1`: Đã mount FAT & đang ghi Log OK** \| `2`: Lỗi thẻ / File System |
 | `143` | `ADR_INPUT_SYS_SD_CSV_COUNT` | Số dòng thông số định kỳ 5s đã ghi thành công vào file `.CSV` |
 | `144` | `ADR_INPUT_SYS_SD_OFFLINE_CNT` | Số sự kiện offline đang chờ trong `EVT_Q.BIN` để gửi bù lên MQTT |
+
+### 3.1. Khối chỉ đọc Đợt 1 — FC04 `160..183` (24 thanh ghi, đọc từ MỘT bản chụp duy nhất)
+
+Giá trị `0xFFFF` = chưa nhận / quá hạn / không xác định (KHÔNG phải 0). Địa chỉ cũ `0..144` không thay đổi. Chi tiết, ý nghĩa bit và cách kiểm tra: [Docs/DOT1_CAN_SLIDER_MODBUS_TEST_GUIDE.md](Docs/DOT1_CAN_SLIDER_MODBUS_TEST_GUIDE.md). Test ngoại tuyến: `Tests\dot1_can_slider\run_tests.bat`.

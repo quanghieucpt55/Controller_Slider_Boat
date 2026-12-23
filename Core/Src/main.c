@@ -41,6 +41,7 @@
 #include "sim.h"
 #include "swconfig.h"
 #include "system_update.h"
+#include "trip_manager.h"
 #include "wdt.h"
 /* USER CODE END Includes */
 
@@ -168,6 +169,7 @@ int main(void) {
   (void)HAL_CAN_Start(&hcan2);
 
   VCU_StateInit();
+  TripManager_Init(NULL, SDLogger_GetTripStorageOps());
   MX_IWDG_Init();
   __HAL_RCC_CLEAR_RESET_FLAGS();
   /* USER CODE END 2 */
@@ -196,6 +198,7 @@ int main(void) {
     ModbusSlaveComp_Run();
 
     VCU_StateTask();
+    BoatTrip_MainTask();
     led_process();
 
     SystemUpdate_Run();

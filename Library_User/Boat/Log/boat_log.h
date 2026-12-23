@@ -23,6 +23,19 @@ enum e_event_log_t
     ChStatus_GPS,                  // Thay đổi trạng thái GPS
 
     ChState_VCU,                  // Thay đổi trạng thái VCU
+
+    /* ĐỢT 1: sự kiện chẩn đoán CAN Slider — CHỈ ghi EVENTS.CSV trên thẻ SD,
+     * KHÔNG đẩy vào EEPROM / khung MQTT 8 byte (giữ nguyên định dạng mạng). */
+    Evt_Can180_Lost = 20,          // Mất khung 0x180+ID
+    Evt_Can180_Recovered = 21,     // 0x180+ID có lại
+    Evt_Can280_Lost = 22,          // Mất khung 0x280+ID
+    Evt_Can280_Recovered = 23,     // 0x280+ID có lại
+    Evt_Driver_DirConflict = 24,   // (forward,reverse)=(1,1): 1=vào, 0=ra
+    Evt_Driver_RawErrUnknown = 25, // Mã lỗi thô d[7] lạ (không có trong bảng)
+    Evt_Driver_BrakeFb = 26,       // Brake driver báo (J2.24) đổi trạng thái
+    Evt_Driver_DirInvalid = 27,    // Chiều ngoài miền {0,1}: 1=vào, 0=ra
+    Evt_Driver_RawErrChg = 28,     // Mã lỗi thô d[7] đổi (mã đã biết); value = mã mới
+    Evt_Vcu_RelayCmd = 29,         // Lệnh rơ-le VCU đổi: b0 YPC b1 contactor b2 disable_motor
 };
 
 /* Lưu dữ liệu của các event */
@@ -65,6 +78,9 @@ extern gps_data_t gpsData;
 
 /** Cập nhật gpsData từ GNSS */
 void BoatGPS_Task(void);
+
+/** Tác vụ định kỳ quản lý chuyến đi (gọi trong main loop sau VCU_StateTask) */
+void BoatTrip_MainTask(void);
 
 cystatus BoatEventLog_ReadPacket(boat_package_event_log_t * buf,uint8_t pos);
 

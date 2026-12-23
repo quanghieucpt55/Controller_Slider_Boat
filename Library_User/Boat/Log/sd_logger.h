@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include "boat_log.h"
 #include "realtime.h"
+#include "trip_manager.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,6 +37,9 @@ void SDLogger_EnqueueCsvEvent(e_event_log_t event, uint32_t event_data,
 bool SDLogger_EnqueueOfflineMqttEvent(const boat_event_log_t *ev);
 
 void SDLogger_GetDiag(sd_logger_diag_t *out);
+
+/* Giao diện lưu trữ bền vững cho TripManager (TRIP_CHK.BIN 2 khe A/B + TRIPS.CSV) */
+const trip_storage_ops_t *SDLogger_GetTripStorageOps(void);
 
 #ifdef __cplusplus
 }

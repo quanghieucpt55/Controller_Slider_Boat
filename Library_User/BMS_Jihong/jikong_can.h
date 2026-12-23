@@ -206,7 +206,7 @@ typedef struct {
 
  /**
   * @brief Gửi lệnh điều khiển tới BMS (ví dụ bật/tắt sạc, xả, cân bằng)
-  * @param hcan  CAN handle (ví dụ &hcan1)
+  * @param hcan  CAN handle (BMS trên CAN2 PB5/PB6 -> &hcan2)
   * @param mask  Bitmask: bit0=cho phép sạc, bit1=cho phép xả, bit2=cho phép cân bằng
   * @param chg   0 = tắt sạc, 1 = bật sạc
   * @param dchg  0 = tắt xả, 1 = bật xả

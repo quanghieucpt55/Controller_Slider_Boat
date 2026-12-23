@@ -17,6 +17,7 @@
 #include "sd_logger.h"
 #include "sdcard_spi.h"
 #include "sim.h"
+#include "trip_manager.h"
 
 gps_data_t gpsData = {0};
 static uint8_t s_eeprom_present = 0u;
@@ -192,6 +193,20 @@ void BoatEventLog_Write(e_event_log_t event,uint32_t event_data)
     }
 }
 
+static void boat_fill_trip_clock(trip_clock_t *clk)
+{
+    realtime_t ts;
+    bool synced = Boat_GetEffectiveTime(&ts);
+    clk->dt[0]       = ts.year;
+    clk->dt[1]       = ts.month;
+    clk->dt[2]       = ts.day;
+    clk->dt[3]       = ts.hour;
+    clk->dt[4]       = ts.minute;
+    clk->dt[5]       = ts.sec;
+    clk->time_synced = synced ? 1u : 0u;
+    clk->uptime_s    = HAL_GetTick() / 1000u;
+}
+
 void BoatGPS_Task(void)
 {
     gnss_diag_info_t diag;
@@ -211,7 +226,47 @@ void BoatGPS_Task(void)
         gpsData.cog       = 0u;
     }
 
+    /* Rút trực tiếp từng mẫu $GPRMC/$GNRMC mới vào TripManager (chỉ 1 nơi rút hàng đợi) */
+    gps_rmc_sample_t rmc_smp;
+    while (gps_rmc_pop_sample(&rmc_smp)) {
+        trip_clock_t clk;
+        boat_fill_trip_clock(&clk);
+        TripManager_OnGpsSample(&rmc_smp, &clk);
+    }
+
     gps_rmc_clear_new();
+}
+
+void BoatTrip_MainTask(void)
+{
+    static uint8_t  s_boot_init = 0u;
+    static uint32_t s_boot_tick = 0u;
+    const uint32_t now = HAL_GetTick();
+
+    if (!s_boot_init) {
+        s_boot_init = 1u;
+        s_boot_tick = now;
+    }
+
+    trip_ign_state_t ign = TRIP_IGN_UNINIT;
+    /* Chờ 30 ms sau boot để bộ chống dội khóa 20 ms của VCU_StateTask ổn định */
+    if ((now - s_boot_tick) >= 30u) {
+#ifdef VCU_MULTI_LEVEL_IGNITION
+        switch (vcu_ctx.inputs.ignition_level) {
+        case IGNITION_LEVEL_0:       ign = TRIP_IGN_OFF;     break;
+        case IGNITION_LEVEL_1:       ign = TRIP_IGN_ON_L1;   break;
+        case IGNITION_LEVEL_2:       ign = TRIP_IGN_ON_L2;   break;
+        case IGNITION_LEVEL_INVALID:
+        default:                     ign = TRIP_IGN_INVALID; break;
+        }
+#else
+        ign = vcu_ctx.inputs.KSI ? TRIP_IGN_ON_L2 : TRIP_IGN_OFF;
+#endif
+    }
+
+    trip_clock_t clk;
+    boat_fill_trip_clock(&clk);
+    TripManager_Task(now, ign, &clk);
 }
 
 // kiểm tra dữ liệu bộ nhớ queue
@@ -346,8 +401,65 @@ void BoatEventLog_Read(uint8_t * buf,uint32_t buf_size,
     buf[0]=totalEvent;
 }
 
+/* ĐỢT 1: chạy tác vụ chẩn đoán CAN Slider (chỉ quan sát) và đẩy sự kiện sang EVENTS.CSV.
+ * KHÔNG gọi BoatEventLog_Write => không ghi EEPROM, không đổi khung MQTT 8 byte. */
+#define DOT1_CSV_DRAIN_PER_CALL 4u
+static uint32_t s_dot1_evt_cursor = 0u;
+
+static bool dot1_map_csv_event(const Can_Slider_DiagEvent_t *e, e_event_log_t *code, uint32_t *value)
+{
+    switch ((Can_Slider_EvtType_t)e->type) {
+    case SLIDER_EVT_CH180_LOST:      *code = Evt_Can180_Lost;      *value = e->new_val; return true;
+    case SLIDER_EVT_CH180_RECOVERED: *code = Evt_Can180_Recovered; *value = e->new_val; return true;
+    case SLIDER_EVT_CH280_LOST:      *code = Evt_Can280_Lost;      *value = e->new_val; return true;
+    case SLIDER_EVT_CH280_RECOVERED: *code = Evt_Can280_Recovered; *value = e->new_val; return true;
+    case SLIDER_EVT_DRV_DIR_CONFLICT:   *code = Evt_Driver_DirConflict; *value = e->new_val; return true;
+    case SLIDER_EVT_DRV_DIR_DOMAIN_ERR: *code = Evt_Driver_DirInvalid;  *value = e->new_val; return true;
+    case SLIDER_EVT_DRV_BRAKE_CHG:      *code = Evt_Driver_BrakeFb;     *value = e->new_val; return true;
+    case SLIDER_EVT_DRV_DIR_CHG:        *code = ChDirection_Motor;      *value = e->new_val; return true;
+    case SLIDER_EVT_DRV_RAW_ERR_CHG:
+        *code = (Can_Slider_IsKnownErrorCode((uint8_t)e->new_val) || (e->new_val == 0u))
+                ? Evt_Driver_RawErrChg : Evt_Driver_RawErrUnknown;
+        *value = e->new_val;
+        return true;
+    case SLIDER_EVT_VCU_RELAY_CMD:   *code = Evt_Vcu_RelayCmd;     *value = e->new_val; return true;
+    default:
+        return false; /* VCU_STATE_CHG đã có ChState_VCU */
+    }
+}
+
+static void Dot1_CanSliderObserveTask(void)
+{
+    Can_Slider_VcuObsInput_t obs;
+    realtime_t ts;
+    VCU_FillObsInput(&obs);
+    obs.time_synced = Boat_GetEffectiveTime(&ts);
+    memcpy(obs.date_time, &ts, sizeof(obs.date_time));
+    Can_Slider_DiagnosticTask(&obs);
+
+    const uint32_t last = Can_Slider_EvtLog_GetLastSeq();
+    if ((last - s_dot1_evt_cursor) > CAN_SLIDER_EVT_LOG_CAPACITY) {
+        s_dot1_evt_cursor = last - CAN_SLIDER_EVT_LOG_CAPACITY; /* đã bị ghi đè trong RAM */
+    }
+    uint8_t budget = DOT1_CSV_DRAIN_PER_CALL;
+    while ((s_dot1_evt_cursor < last) && (budget > 0u) && SDCard_IsReadyForFs()) {
+        Can_Slider_DiagEvent_t e;
+        e_event_log_t code;
+        uint32_t value;
+        s_dot1_evt_cursor++;
+        budget--;
+        if (Can_Slider_EvtLog_Get(s_dot1_evt_cursor, &e) && dot1_map_csv_event(&e, &code, &value)) {
+            realtime_t ets;
+            memcpy(&ets, e.date_time, sizeof(ets));
+            SDLogger_EnqueueCsvEvent(code, value, &ets, e.time_quality != 0u);
+        }
+    }
+}
+
 void BoatEventUpdate(void) 
 {
+    Dot1_CanSliderObserveTask();
+
     if (current_event_data.pow_status != vcu_ctx.outputs.contactor_on) {
         current_event_data.pow_status = vcu_ctx.outputs.contactor_on;
         BoatEventLog_Write(Pow_Status_Driver, current_event_data.pow_status);

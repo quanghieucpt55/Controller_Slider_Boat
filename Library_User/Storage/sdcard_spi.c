@@ -39,15 +39,18 @@
 #define SD_SPI_CMD58     58u
 
 #define SD_PWR_ON_SETTLE_MS      220u
+#define SD_PWR_OFF_DISCHARGE_MS  150u
 #define SD_AFTER_CMD0_SETTLE_MS  5u
 #define SD_ACMD41_POLL_MS        15u
 #define SD_ACMD41_TIMEOUT_MS     1200u
 #define SD_WRITE_BUSY_TIMEOUT_MS 500u
 #define SD_CD_DEBOUNCE_MS        100u
 #define SD_NO_CARD_RETRY_MS      3000u
+#define SD_ERROR_RETRY_MS        10000u
 
 typedef enum {
     SD_STATE_IDLE = 0,
+    SD_STATE_PWR_OFF_WAIT,
     SD_STATE_PWR_ON_WAIT,
     SD_STATE_INIT_CMD0,
     SD_STATE_INIT_CMD8,
@@ -539,6 +542,23 @@ void SDCard_Task(void)
             if (sd_quick_probe_card_present()) {
                 sd_begin_init();
             }
+        } else if ((s_status == SD_STATUS_ERROR) &&
+                   ((now - s_idle_retry_tick) >= SD_ERROR_RETRY_MS)) {
+            /* Tự ngắt nguồn 3V3_SD (PD9=HIGH -> Q3 OFF) xả tụ 150 ms rồi khởi tạo lại thẻ */
+            s_card_ready_fs = 0u;
+            s_status        = SD_STATUS_BUSY;
+            SD_CS_LOW();
+            SD_MOSI_LOW();
+            SD_SCK_LOW();
+            HAL_GPIO_WritePin(SD_RST_GPIO_Port, SD_RST_Pin, GPIO_PIN_SET);
+            s_state      = SD_STATE_PWR_OFF_WAIT;
+            s_state_tick = now;
+        }
+        break;
+
+    case SD_STATE_PWR_OFF_WAIT:
+        if ((now - s_state_tick) >= SD_PWR_OFF_DISCHARGE_MS) {
+            sd_begin_init();
         }
         break;
 

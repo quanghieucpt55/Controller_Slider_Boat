@@ -7,3 +7,7 @@ Release/
 *.cyclo
 *.launch
 *.bak
+
+Tests/*/build/
+*.obj
+*.exe
