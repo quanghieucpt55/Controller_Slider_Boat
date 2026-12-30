@@ -5,6 +5,14 @@
 // Chỉ đọc
 #define ADR_INPUT_SIGNAL_QUALITY          0    // u16, chất lượng sóng (3x0)
 #define ADR_INPUT_BMS_STATUS              1    // bit, trạng thái BMS (3x1)
+/* Nhiệt độ từng vùng cell T1..T5 (CAN2 0x18F228F4) & số chu kỳ sạc-xả (0x18F128F4) — nằm gọn trong block 0..37 */
+#define ADR_INPUT_PACK_TEMP_MASK          2    // u16: bit0..4 = cảm biến T1..T5 tồn tại
+#define ADR_INPUT_PACK_TEMP_1             3    // s16: Nhiệt độ vùng cell T1 (°C), 0x7FFF = không có
+#define ADR_INPUT_PACK_TEMP_2             4    // s16: Nhiệt độ vùng cell T2 (°C), 0x7FFF = không có
+#define ADR_INPUT_PACK_TEMP_3             5    // s16: Nhiệt độ vùng cell T3 (°C), 0x7FFF = không có
+#define ADR_INPUT_PACK_TEMP_4             6    // s16: Nhiệt độ vùng cell T4 (°C), 0x7FFF = không có
+#define ADR_INPUT_PACK_TEMP_5             7    // s16: Nhiệt độ cảm biến T5/MOS (°C), 0x7FFF = không có
+#define ADR_INPUT_PACK_CYCLE_COUNT        8    // u16: Số chu kỳ sạc-xả (Cyc)
 #define ADR_INPUT_SOLAR_FAULT            10    // u16, 0=OK, 1=Mất kết nối RS485 MPPT, 2=Lỗi bảo vệ MPPT (3x10)
 /* Khối MPPT Solar (FC04 11..28 — nằm gọn trong block 0..37 YPC đọc sẵn mỗi chu kỳ, tương thích ngược 100%) */
 #define ADR_INPUT_MPPT_LINK_STATE        11    // u16: 0=Đang dò/Chưa thấy, 1=ONLINE, 2=Mất kết nối (Timeout >4.5s)
@@ -25,6 +33,9 @@
 #define ADR_INPUT_MPPT_SET_CURR_LIM      26    // u16: Giới hạn dòng sạc cài đặt (0.1 A)
 #define ADR_INPUT_MPPT_SLAVE_DC_INFO     27    // u16: (slave_id << 8) | (dc_output_state & 0xFF)
 #define ADR_INPUT_MPPT_AGE_MS            28    // u16: Tuổi gói hợp lệ gần nhất (ms), 0xFFFF = chưa từng nhận
+#define ADR_INPUT_PACK_CAP_REMAIN_DAH    29    // u16: Dung lượng còn lại BMS CAN 0x18F128F4 (0.1 Ah)
+#define ADR_INPUT_PACK_CAP_FULL_DAH      30    // u16: Dung lượng đầy thực tế BMS CAN 0x18F128F4 (0.1 Ah)
+#define ADR_INPUT_PACK_SOH               31    // u16: Độ khỏe pin SOH BMS CAN 0x18F428F4 (%)
 
 // Nhóm pin / cell
 #define ADR_INPUT_PACK_VOLTAGE           32    // u16, điện áp pin (V*10) (3x32)

@@ -319,6 +319,17 @@ static void Modbus_MapInputRegs(void)
         inputReg[ADR_INPUT_MPPT_AGE_MS]          = mppt.age_ms;
     }
 
+    inputReg[ADR_INPUT_PACK_TEMP_MASK]      = (uint16_t)bms.allTemp.mask;
+    for (uint8_t ti = 0; ti < 5u; ti++) {
+        const uint8_t present = ((bms.allTemp.mask >> ti) & 0x01u) && (bms.allTemp.temp[ti] != (int8_t)0xFF);
+        inputReg[ADR_INPUT_PACK_TEMP_1 + ti] = present ? u16_from_s16((int16_t)bms.allTemp.temp[ti]) : 0x7FFFu;
+    }
+    inputReg[ADR_INPUT_PACK_CYCLE_COUNT]    = bms.batt2.cycle_count;
+
+    inputReg[ADR_INPUT_PACK_CAP_REMAIN_DAH] = u16_from_float_scale(bms.batt2.cap_remain_Ah, 10.0f);
+    inputReg[ADR_INPUT_PACK_CAP_FULL_DAH]   = u16_from_float_scale(bms.batt2.cap_full_Ah, 10.0f);
+    inputReg[ADR_INPUT_PACK_SOH]            = (uint16_t)bms.info.soh_percent;
+
     inputReg[ADR_INPUT_PACK_VOLTAGE] = u16_from_float_scale(bms.batt1.voltage_V, 10.0f);
     inputReg[ADR_INPUT_PACK_CURRENT] = u16_from_float_s16_scale(bms.batt1.current_A, 10.0f);
     inputReg[ADR_INPUT_PACK_CAPACITY] = (uint16_t)bms.batt1.soc_percent;
