@@ -8,8 +8,13 @@
 #include "boat_log.h"
 #include "gps_types.h"
 #include "sd_logger.h"
+#include "event_sync.h"
 #include "trip_manager.h"
 #include "modbus_slave_comp.h"
+#if defined(__has_include) && __has_include("mppt_master.h")
+#include "mppt_master.h"
+#define HAVE_MPPT_MASTER_H 1
+#endif
 #include "sim.h"
 #include "sdcard_spi.h"
 #include <string.h>
@@ -110,3 +115,19 @@ void TripManager_CaptureSnapshot(trip_snapshot_t *out)
         memset(out, 0, sizeof(*out));
     }
 }
+
+void EventSync_CaptureSnapshot(event_sync_snapshot_t *out)
+{
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+}
+
+#ifdef HAVE_MPPT_MASTER_H
+void MpptMaster_CaptureSnapshot(mppt_snapshot_t *out)
+{
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+}
+#endif

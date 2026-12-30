@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "modbus_rtu_interface.h"
+#include "mppt_master.h"
 #include "gnss_uart_dma.h"
 #include "clock.h"
 #include "sim.h"
@@ -66,6 +67,7 @@ extern DMA_HandleTypeDef hdma_usart3_rx;
 extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart6;
 /* USER CODE BEGIN EV */
+extern UART_HandleTypeDef huart1;
 extern UART_HandleTypeDef huart3;
 /* USER CODE END EV */
 
@@ -277,6 +279,14 @@ void TIM2_IRQHandler(void)
   /* USER CODE BEGIN TIM2_IRQn 1 */
   ClockTimerIsr_Run();
   /* USER CODE END TIM2_IRQn 1 */
+}
+
+/**
+  * @brief This function handles USART1 global interrupt (MPPT RS485 A2/B2: PA9 TX / PA10 RX).
+  */
+void USART1_IRQHandler(void)
+{
+  MpptMaster_UartIsr(&huart1);
 }
 
 /**

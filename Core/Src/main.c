@@ -34,9 +34,11 @@
 #include "jikong_can.h"
 #include "modbus_rtu_interface.h"
 #include "modbus_slave_comp.h"
+#include "mppt_master.h"
 #include "network.h"
 #include "realtime.h"
 #include "sd_logger.h"
+#include "event_sync.h"
 #include "sdcard_spi.h"
 #include "sim.h"
 #include "swconfig.h"
@@ -55,6 +57,7 @@ IWDG_HandleTypeDef hiwdg;
 
 TIM_HandleTypeDef htim2;
 
+UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 UART_HandleTypeDef huart3;
 UART_HandleTypeDef huart6;
@@ -69,6 +72,7 @@ static void MX_CAN2_Init(void);
 static void MX_IWDG_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_USART6_UART_Init(void);
+static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_USART3_UART_Init(void);
 static void MX_I2C1_Init(void);
@@ -133,6 +137,7 @@ int main(void) {
   MX_TIM2_Init();
   MX_USART6_UART_Init();
   MX_USART2_UART_Init();
+  MX_USART1_UART_Init();
   MX_USART3_UART_Init();
   MX_I2C1_Init();
 
@@ -142,14 +147,29 @@ int main(void) {
     IMD_Init(&hi2c1);
   }
 
-  /* Modbus RTU Slave & Timer hệ thống */
+  /* Modbus RTU Slave (A1/B1 YPC) & MPPT RS485 Master/Sniffer (A2/B2) */
   ModbusRTU_UartInit();
   ModbusSlaveComp_Init();
+  MpptMaster_Init(&huart1);
   ClockTimer_Init();
+
+  /* Ghi nhận nguyên nhân reset STM32 TRƯỚC khi xóa cờ RCC->CSR */
+  {
+    uint16_t rst_mask = 0u;
+    if (__HAL_RCC_GET_FLAG(RCC_FLAG_PINRST))  rst_mask |= EVT_RESET_PIN;
+    if (__HAL_RCC_GET_FLAG(RCC_FLAG_PORRST))  rst_mask |= EVT_RESET_POR;
+    if (__HAL_RCC_GET_FLAG(RCC_FLAG_SFTRST))  rst_mask |= EVT_RESET_SFT;
+    if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST)) rst_mask |= EVT_RESET_IWDG;
+    if (__HAL_RCC_GET_FLAG(RCC_FLAG_WWDGRST)) rst_mask |= EVT_RESET_WWDG;
+    if (__HAL_RCC_GET_FLAG(RCC_FLAG_LPWRRST)) rst_mask |= EVT_RESET_LPWR;
+    EventSync_SetResetReason(rst_mask);
+  }
 
   /* MicroSD & FatFs Logger khởi tạo sớm để ghi trọn vẹn sự kiện từ lúc boot */
   SDCard_Init();
   SDLogger_Init();
+  EventSync_Init(NULL, SDLogger_GetEventStorageOps());
+  TelemBackfill_Init(NULL, SDLogger_GetTelemBackfillStorageOps());
 
   /* GPS L70: USART3 DMA circular */
   (void)GNSS_UART_DMA_Start(GNSS_UART_HANDLE);
@@ -195,6 +215,7 @@ int main(void) {
     Realtime_Run();
 
     IMD_Task();
+    MpptMaster_Task();
     ModbusSlaveComp_Run();
 
     VCU_StateTask();
@@ -366,6 +387,23 @@ static void MX_TIM2_Init(void) {
   sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
   sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
   if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK) {
+    Error_Handler();
+  }
+}
+
+/**
+ * @brief USART1 Initialization Function (RS485 A2/B2 MPPT: PA9 TX / PA10 RX, 2400 8N1)
+ */
+static void MX_USART1_UART_Init(void) {
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 2400;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart1) != HAL_OK) {
     Error_Handler();
   }
 }

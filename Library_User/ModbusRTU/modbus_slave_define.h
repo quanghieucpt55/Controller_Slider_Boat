@@ -5,7 +5,26 @@
 // Chỉ đọc
 #define ADR_INPUT_SIGNAL_QUALITY          0    // u16, chất lượng sóng (3x0)
 #define ADR_INPUT_BMS_STATUS              1    // bit, trạng thái BMS (3x1)
-#define ADR_INPUT_SOLAR_FAULT            10    // u16, lỗi Solar (3x10)
+#define ADR_INPUT_SOLAR_FAULT            10    // u16, 0=OK, 1=Mất kết nối RS485 MPPT, 2=Lỗi bảo vệ MPPT (3x10)
+/* Khối MPPT Solar (FC04 11..28 — nằm gọn trong block 0..37 YPC đọc sẵn mỗi chu kỳ, tương thích ngược 100%) */
+#define ADR_INPUT_MPPT_LINK_STATE        11    // u16: 0=Đang dò/Chưa thấy, 1=ONLINE, 2=Mất kết nối (Timeout >4.5s)
+#define ADR_INPUT_MPPT_STATUS_FLAGS      12    // u16: Raw bitmap 40004 (b0..b5 lỗi/PV thấp, b6..b9 chế độ sạc, b15 Standby)
+#define ADR_INPUT_MPPT_PV_VOLT           13    // u16: Điện áp tấm pin mặt trời PV (0.1 V)
+#define ADR_INPUT_MPPT_CHG_VOLT          14    // u16: Điện áp ngõ sạc MPPT (0.1 V)
+#define ADR_INPUT_MPPT_CHG_CURR          15    // u16: Dòng sạc thực tế MPPT (0.1 A)
+#define ADR_INPUT_MPPT_POWER_W           16    // u16: Công suất sạc mặt trời tức thời (1 W, bão hòa 65535)
+#define ADR_INPUT_MPPT_BATT_VOLT         17    // u16: Điện áp cực pin đo tại MPPT (0.1 V)
+#define ADR_INPUT_MPPT_LOAD_CURR         18    // u16: Dòng ngõ ra tải DC của MPPT (0.1 A)
+#define ADR_INPUT_MPPT_MODULE_TEMP       19    // s16: Nhiệt độ bên trong bộ sạc MPPT (°C)
+#define ADR_INPUT_MPPT_ENERGY_WH_HI      20    // u32 HI: Tổng sản lượng điện mặt trời tích lũy (1 Wh)
+#define ADR_INPUT_MPPT_ENERGY_WH_LO      21    // u32 LO: Tổng sản lượng điện mặt trời tích lũy (1 Wh)
+#define ADR_INPUT_MPPT_BATT_TYPE         22    // u16: Loại pin cài trên MPPT (0=Lead, 1=GEL, 2=LiFePO4, 3=Li-ion, 4=User)
+#define ADR_INPUT_MPPT_SET_EQ_VOLT       23    // u16: Áp sạc đầy / cân bằng cài đặt (0.1 V)
+#define ADR_INPUT_MPPT_SET_FLOAT_VOLT    24    // u16: Áp sạc thả nổi cài đặt (0.1 V)
+#define ADR_INPUT_MPPT_SET_DISCHG_VOLT   25    // u16: Ngưỡng cắt xả cài đặt (0.1 V)
+#define ADR_INPUT_MPPT_SET_CURR_LIM      26    // u16: Giới hạn dòng sạc cài đặt (0.1 A)
+#define ADR_INPUT_MPPT_SLAVE_DC_INFO     27    // u16: (slave_id << 8) | (dc_output_state & 0xFF)
+#define ADR_INPUT_MPPT_AGE_MS            28    // u16: Tuổi gói hợp lệ gần nhất (ms), 0xFFFF = chưa từng nhận
 
 // Nhóm pin / cell
 #define ADR_INPUT_PACK_VOLTAGE           32    // u16, điện áp pin (V*10) (3x32)
@@ -132,6 +151,28 @@
 #define ADR_INPUT_D1_TRACE_COUNT         183   // u16, bit0-14 số mẫu trace, bit15 = đã đóng băng sau sự cố
 #define ADR_INPUT_D1_FIRST               ADR_INPUT_D1_SNAP_SEQ_HI
 #define ADR_INPUT_D1_LAST                ADR_INPUT_D1_TRACE_COUNT
+
+/* =======================  ĐỢT 3: HỘP ĐEN SD & ĐỒNG BỘ 4G/MQTT (FC04 184..199) =======================
+ * Offset PDU tính từ 0 (16 thanh ghi liên tiếp -> đọc trọn trong 1 khung FC04).
+ * Toàn bộ lấy từ MỘT bản chụp nhất quán (EventSync_CaptureSnapshot). Bộ đếm bão hòa tại 0xFFFF. */
+#define ADR_INPUT_D3_BOOT_ID_LO          184   // u16, mã phiên boot hiện tại (word thấp)
+#define ADR_INPUT_D3_RESET_REASON        185   // u16 bitmask RCC->CSR (b0=PIN b1=POR b2=SFT b3=IWDG b4=WWDG b5=LPWR)
+#define ADR_INPUT_D3_SYNC_STATE          186   // u16: 0=IDLE 1=WAIT_LINK 2=IN_FLIGHT 3=BACKOFF 4=COMMIT_PENDING
+#define ADR_INPUT_D3_FLAGS               187   // u16 bitmask EVT_SYNC_FLAG_* (xem event_sync.h)
+#define ADR_INPUT_D3_EVT_GENERATED       188   // u16, tổng sự kiện phát sinh (bão hòa)
+#define ADR_INPUT_D3_EVT_PERSISTED       189   // u16, tổng sự kiện đã lưu bền vững xuống SD EVT_Q.BIN
+#define ADR_INPUT_D3_EVT_ACKED           190   // u16, tổng sự kiện đã nhận đúng PUBACK(packet_id)
+#define ADR_INPUT_D3_EVT_PENDING         191   // u16, tổng sự kiện đang chờ đồng bộ (SD + RAM staging)
+#define ADR_INPUT_D3_EVT_DROPPED         192   // u16, tổng sự kiện bị từ chối khi đầy hàng đợi (không ghi đè im lặng)
+#define ADR_INPUT_D3_RETRY_CNT           193   // u16, số lần thử gửi lại sự kiện (timeout/rớt mạng)
+#define ADR_INPUT_D3_BAD_ACK_CNT         194   // u16, số PUBACK sai packet_id / trễ / trùng bị bỏ qua
+#define ADR_INPUT_D3_SD_ERR_CNT          195   // u16, số lỗi đọc/ghi SD hoặc bản ghi CRC lỗi đã cô lập
+#define ADR_INPUT_D3_CSV_EVT_CNT         196   // u16, số dòng lịch sử sự kiện đã ghi vào EVENTS.CSV
+#define ADR_INPUT_D3_TEL_PENDING         197   // u16, số điểm quỹ đạo 30s đang chờ đẩy bù trong TEL_Q.BIN
+#define ADR_INPUT_D3_TEL_ACKED           198   // u16, tổng điểm quỹ đạo 30s đã đẩy bù lên scharge/backup/<ID>
+#define ADR_INPUT_D3_DROP_CYCLES         199   // u16, số lần mất kết nối 4G/MQTT trong phiên chạy
+#define ADR_INPUT_D3_FIRST               ADR_INPUT_D3_BOOT_ID_LO
+#define ADR_INPUT_D3_LAST                ADR_INPUT_D3_DROP_CYCLES
 
 /* =======================  HÀNH TRÌNH GPS (FC04 200..227) =======================
  * Offset PDU tính từ 0 (28 thanh ghi liên tiếp -> đọc trọn trong 1 khung FC04).

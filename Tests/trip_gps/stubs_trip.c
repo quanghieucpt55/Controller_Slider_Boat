@@ -10,7 +10,9 @@
 #include "gps_types.h"
 #include "gps_rmc.h"
 #include "sd_logger.h"
+#include "event_sync.h"
 #include "modbus_slave_comp.h"
+#include "mppt_master.h"
 #include "sim.h"
 #include "sdcard_spi.h"
 #include <string.h>
@@ -106,3 +108,17 @@ void GNSS_GetDiagInfo(gnss_diag_info_t *o)
 void SDLogger_GetDiag(sd_logger_diag_t *o) { memset(o, 0, sizeof(*o)); o->mount_state = 1u; o->csv_write_count = 9u; o->offline_pending = 2u; }
 uint16_t SDCard_GetStatus(void) { return SD_STATUS_READY; }
 bool ModbusSlaveComp_IsOnline(uint32_t t) { (void)t; return mock_hmi_online; }
+
+void EventSync_CaptureSnapshot(event_sync_snapshot_t *out)
+{
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+}
+
+void MpptMaster_CaptureSnapshot(mppt_snapshot_t *out)
+{
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+}

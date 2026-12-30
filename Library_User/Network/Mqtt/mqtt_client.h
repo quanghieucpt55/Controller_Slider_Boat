@@ -47,10 +47,16 @@ void Client_SubTopic_FirmwareUpdate(Client * c);
 void Client_ConnectBroker(Client * c);
 
 //Hàm publish thông tin sự kiện lỗi, thay đổi trạng thái...
+uint16_t Mqtt_NextPacketId(Client * c);
 bool Client_PublishBoat_Event(Client * c);
+bool Client_PublishBoat_Event_Ex(Client * c, uint32_t now_ms, uint16_t * out_packet_id);
 
 /* Hàm publish dữ liệu chi tiết (trả true nếu đã gửi gói MQTT) */
 bool Client_Ping_Boat(Client * c);// ping connect
+bool Client_Ping_Boat_Ex(Client * c, uint16_t * out_packet_id);
+
+/* ĐỢT 3: Đẩy bù điểm quỹ đạo/thông số 30s (TEL_Q.BIN) lên scharge/backup/<ID> (ưu tiên thấp hơn Event) */
+bool Client_PublishBoat_Backup_Ex(Client * c, uint32_t now_ms, uint16_t * out_packet_id);
 
 // Hàm giải mã dữ liệu nhận được
 lwmqtt_err_t Mqtt_DecodePacket(Client * c);

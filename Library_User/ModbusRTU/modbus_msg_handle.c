@@ -13,7 +13,9 @@
 #include "gnss_uart_dma.h"
 #include "sdcard_spi.h"
 #include "sd_logger.h"
+#include "event_sync.h"
 #include "trip_manager.h"
+#include "mppt_master.h"
 
 static inline uint16_t u16_clamp_u32(uint32_t v)
 {
@@ -246,6 +248,26 @@ static void Modbus_MapTripRegs(const trip_snapshot_t *t)
     inputReg[ADR_INPUT_TRIP_LAST_END_REASON] = t->last_end_reason;
 }
 
+static void Modbus_MapDot3Regs(const event_sync_snapshot_t *d3, uint16_t csv_evt_cnt)
+{
+    inputReg[ADR_INPUT_D3_BOOT_ID_LO]    = (uint16_t)(d3->boot_session_id & 0xFFFFu);
+    inputReg[ADR_INPUT_D3_RESET_REASON]  = d3->reset_reason;
+    inputReg[ADR_INPUT_D3_SYNC_STATE]    = d3->sync_state;
+    inputReg[ADR_INPUT_D3_FLAGS]         = d3->flags;
+    inputReg[ADR_INPUT_D3_EVT_GENERATED] = d1_sat32(d3->events_generated);
+    inputReg[ADR_INPUT_D3_EVT_PERSISTED] = d1_sat32(d3->events_persisted);
+    inputReg[ADR_INPUT_D3_EVT_ACKED]     = d1_sat32(d3->events_acked);
+    inputReg[ADR_INPUT_D3_EVT_PENDING]   = d1_sat32(d3->events_pending);
+    inputReg[ADR_INPUT_D3_EVT_DROPPED]   = d1_sat32(d3->events_dropped);
+    inputReg[ADR_INPUT_D3_RETRY_CNT]     = d1_sat32(d3->retry_cnt);
+    inputReg[ADR_INPUT_D3_BAD_ACK_CNT]   = d1_sat32(d3->bad_ack_cnt);
+    inputReg[ADR_INPUT_D3_SD_ERR_CNT]    = d1_sat32(d3->sd_err_cnt);
+    inputReg[ADR_INPUT_D3_CSV_EVT_CNT]   = csv_evt_cnt;
+    inputReg[ADR_INPUT_D3_TEL_PENDING]   = d1_sat32(d3->tel_pending);
+    inputReg[ADR_INPUT_D3_TEL_ACKED]     = d1_sat32(d3->tel_acked);
+    inputReg[ADR_INPUT_D3_DROP_CYCLES]   = d1_sat32(d3->link_drop_cycles);
+}
+
 static void Modbus_MapInputRegs(void)
 {
     const uint32_t driver_error_mask = can_slider.effective_error_code;
@@ -264,7 +286,38 @@ static void Modbus_MapInputRegs(void)
     if (vcu_ctx.bms_critical_error && bms.bmsErrInfo.raw != 0) bms_status = 2;
     inputReg[ADR_INPUT_BMS_STATUS] = bms_status;
 
-    inputReg[ADR_INPUT_SOLAR_FAULT] = 0;
+    /* Ánh xạ trọn bộ thông số bộ sạc MPPT Solar (RS485 Cổng 2 — Header A2/B2, FC04 10..28) */
+    {
+        mppt_snapshot_t mppt;
+        MpptMaster_CaptureSnapshot(&mppt);
+
+        uint16_t solar_fault = 0u;
+        if (mppt.online && (mppt.fault_flags != 0u)) {
+            solar_fault = 2u; /* Lỗi bảo vệ phần cứng MPPT */
+        } else if (mppt.comm_lost) {
+            solar_fault = 1u; /* Mất kết nối RS485 A2/B2 */
+        }
+        inputReg[ADR_INPUT_SOLAR_FAULT]          = solar_fault;
+        inputReg[ADR_INPUT_MPPT_LINK_STATE]      = mppt.online ? 1u : (mppt.comm_lost ? 2u : 0u);
+        inputReg[ADR_INPUT_MPPT_STATUS_FLAGS]    = mppt.status_flags;
+        inputReg[ADR_INPUT_MPPT_PV_VOLT]         = mppt.pv_volt_dV;
+        inputReg[ADR_INPUT_MPPT_CHG_VOLT]        = mppt.chg_volt_dV;
+        inputReg[ADR_INPUT_MPPT_CHG_CURR]        = mppt.chg_curr_dA;
+        inputReg[ADR_INPUT_MPPT_POWER_W]         = u16_clamp_u32(mppt.power_W);
+        inputReg[ADR_INPUT_MPPT_BATT_VOLT]       = mppt.batt_volt_dV;
+        inputReg[ADR_INPUT_MPPT_LOAD_CURR]       = mppt.dc_load_curr_dA;
+        inputReg[ADR_INPUT_MPPT_MODULE_TEMP]     = u16_from_s16(mppt.module_temp_C);
+        inputReg[ADR_INPUT_MPPT_ENERGY_WH_HI]    = (uint16_t)(mppt.total_energy_Wh >> 16);
+        inputReg[ADR_INPUT_MPPT_ENERGY_WH_LO]    = (uint16_t)(mppt.total_energy_Wh & 0xFFFFu);
+        inputReg[ADR_INPUT_MPPT_BATT_TYPE]       = (uint16_t)mppt.battery_type;
+        inputReg[ADR_INPUT_MPPT_SET_EQ_VOLT]     = mppt.eq_volt_dV;
+        inputReg[ADR_INPUT_MPPT_SET_FLOAT_VOLT]  = mppt.float_volt_dV;
+        inputReg[ADR_INPUT_MPPT_SET_DISCHG_VOLT] = mppt.dischg_lim_dV;
+        inputReg[ADR_INPUT_MPPT_SET_CURR_LIM]    = mppt.chg_curr_lim_dA;
+        inputReg[ADR_INPUT_MPPT_SLAVE_DC_INFO]   = (uint16_t)(((uint16_t)mppt.slave_id << 8) |
+                                                              (uint16_t)(mppt.dc_output_state & 0xFFu));
+        inputReg[ADR_INPUT_MPPT_AGE_MS]          = mppt.age_ms;
+    }
 
     inputReg[ADR_INPUT_PACK_VOLTAGE] = u16_from_float_scale(bms.batt1.voltage_V, 10.0f);
     inputReg[ADR_INPUT_PACK_CURRENT] = u16_from_float_s16_scale(bms.batt1.current_A, 10.0f);
@@ -364,7 +417,11 @@ static void Modbus_MapInputRegs(void)
     inputReg[ADR_INPUT_DRIVER_ALM_OVER_VOLT] = ((driver_warning_mask & mask_over_voltage_batt) != 0u) ? 1u : 0u;
     inputReg[ADR_INPUT_IMD_MEASURE_WARN] = IMD_IsMeasureFault() ? 1u : 0u;
 
-    inputReg[ADR_INPUT_DRIVER_VOLT]    = u16_from_float_scale(can_slider.slider_2.battery_voltage, 10.0f);
+    /* Bù sai số dương +3.0 V của mạch chia áp ADC nội bộ trên Driver SDJ-15KW (đo VOM B+/B- = 80V, CAN báo 83V) */
+    float drv_volt_cal = (can_slider.slider_2.battery_voltage > 10.0f)
+                             ? (can_slider.slider_2.battery_voltage - 3.0f)
+                             : can_slider.slider_2.battery_voltage;
+    inputReg[ADR_INPUT_DRIVER_VOLT]    = u16_from_float_scale(drv_volt_cal, 10.0f);
     inputReg[ADR_INPUT_DRIVER_CURRENT] = u16_from_float_s16_scale(can_slider.slider_2.dc_current, 10.0f);
     inputReg[ADR_INPUT_BALANCE]        = (uint16_t)can_slider.motor_direc;
     inputReg[ADR_INPUT_SPEED]          = (uint16_t)can_slider.slider_1.motor_rpm;
@@ -397,6 +454,15 @@ static void Modbus_MapInputRegs(void)
         Modbus_MapDot1Regs(&snap);
     }
 
+    /* ĐỢT 3: Hộp đen SD & đồng bộ 4G/MQTT (FC04 184..199) */
+    {
+        event_sync_snapshot_t d3_snap;
+        sd_logger_diag_t sd_d3;
+        EventSync_CaptureSnapshot(&d3_snap);
+        SDLogger_GetDiag(&sd_d3);
+        Modbus_MapDot3Regs(&d3_snap, sd_d3.evt_write_count);
+    }
+
     /* Hành trình GPS: khối chỉ đọc FC04 200..227 — đọc từ MỘT bản chụp nhất quán */
     {
         trip_snapshot_t trip_snap;
@@ -413,6 +479,14 @@ static void Modbus_MapCoils(void)
     const uint32_t mask_over_voltage_batt = 0x0020u;
     const uint32_t mask_motor_temp_high = 0x0040u;
 
+    {
+        mppt_snapshot_t mppt_c;
+        MpptMaster_CaptureSnapshot(&mppt_c);
+        const bool solar_charging = mppt_c.online &&
+                                    ((mppt_c.power_W >= 15u) ||
+                                     ((mppt_c.status_flags & MPPT_ACTIVE_CHARGE_MASK) != 0u));
+        coils[ADR_COIL_LOGO_SOLAR] = solar_charging ? 0x01 : 0x00;
+    }
     coils[ADR_COIL_LOGO_BATTERY]  = (bms.batt1.voltage_V > 1.0f) ? 0x01 : 0x00;
     coils[ADR_COIL_LOGO_CHARGE]   = (bms.swSta.chgPlug) ? 0x01 : 0x00;
     coils[ADR_COIL_LOGO_MOTOR]    = (can_slider.slider_2.battery_voltage > 1.0f) ? 0x01 : 0x00;

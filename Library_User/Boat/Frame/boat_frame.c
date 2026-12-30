@@ -7,9 +7,15 @@
 #include "realtime.h"
 #include "boat_frame.h"
 #include "boat_log.h"
+#include "event_sync.h"
+#include "sd_logger.h"
+#include "trip_manager.h"
+#include "gnss_uart_dma.h"
 #include "imd.h"
+#include "mppt_master.h"
 #include "VCU_State.h"
 #include "string.h"
+#include <stdio.h>
 
 /* ==============================================================
  *  Frame Ping 350B — khung SmartCharger, ánh xạ thuyền.
@@ -197,9 +203,10 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
 
     memset(buf, 0x00, SCHARGE_FRAME_SIZE);
 
-    realtime_t frameTime = currentTime;
+    realtime_t frameTime;
+    (void)Boat_GetEffectiveTime(&frameTime);
     if (!ValidTime(&frameTime)) {
-        /* Khi bring-up tắt DS1302 hoặc pin RTC hết -> dùng thời gian fallback hợp lệ để vẫn gửi được gói Ping MQTT */
+        /* Khi bring-up tắt DS1302 hoặc pin RTC hết & chưa có GPS -> dùng thời gian fallback hợp lệ để vẫn gửi được gói Ping MQTT */
         uint32_t up_s    = HAL_GetTick() / 1000u;
         frameTime.year   = 26u;
         frameTime.month  = 12u;
@@ -211,6 +218,8 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
 
     const bool gps_ok = (gpsData.state == 3u);
     const bool driver_alive = Can_Slider_IsAlive(1000u);
+    mppt_snapshot_t mppt;
+    MpptMaster_CaptureSnapshot(&mppt);
 
     /* ---- 0–12: RTC + FW + ID ---- */
     put_u8(buf,  0, frameTime.sec);
@@ -277,7 +286,8 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
     put_u16(buf, 50, (uint16_t)bms.cellArray.cell_count);
     put_u16(buf, 52, (uint16_t)(uint8_t)bms.cellTemp.avg_temp_C);
     put_u16(buf, 54, (uint16_t)(uint8_t)bms.allTemp.temp[0]);
-    put_u16(buf, 56, (uint16_t)(uint8_t)bms.allTemp.temp[1]);
+    /* Byte 56..57 (Bms.TubeTempT3 -> lưu DB SchargeLog.TubeTemp): Nhiệt độ bộ sạc MPPT (°C) */
+    put_u16(buf, 56, (mppt.online && (mppt.module_temp_C > 0)) ? (uint16_t)mppt.module_temp_C : 0u);
     put_u32(buf, 58, SCALE_AH_TO_MAH(bms.batt2.cap_full_Ah));
     put_u32(buf, 62, SCALE_AH_TO_MAH(bms.batt2.cap_remain_Ah));
     put_u16(buf, 66, build_bms_warn16());
@@ -288,8 +298,11 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
         put_u8(buf, 196, bms.swSta.chgPlug ? 1u : 0u);
         put_u8(buf, 197, (uint8_t)bms_conn);
     }
-    put_i16(buf, 72, clamp_i16(SCALE_001(bms.chgInfo.chg_volt_V)));
-    put_i16(buf, 74, (int16_t)bms.chgInfo.chg_curr_A);
+    /* Byte 72..75 (Bms.MaxVoltage ÷100 & Bms.MaxCurrentCharger -> lưu DB SchargeLog):
+     *   - MaxVoltage        = Điện áp ngõ sạc MPPT (V, độ phân giải 0.1V)
+     *   - MaxCurrentCharger = Công suất sạc mặt trời tức thời (W, 0..32767 W) */
+    put_i16(buf, 72, mppt.online ? clamp_i16((int32_t)mppt.chg_volt_dV * 10) : 0);
+    put_i16(buf, 74, mppt.online ? clamp_i16((int32_t)mppt.power_W) : 0);
 
     /* ---- 76–195: 40 cell ---- */
     for (uint8_t i = 0; i < 40u; i++) {
@@ -325,12 +338,14 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
     put_i32(buf, 217, SCALE_VOLT_01V(bms.chgInfo.chg_volt_V));
     put_i32(buf, 221, SCALE_VOLT_01V(bms.batt1.voltage_V));
 
-    /* ---- 225–232: TempAlu1/2 Value÷10; IsOpen = bool (KHÔNG dùng cho IMD) ---- */
-    put_u16(buf, 225, temp_x10_u16((int32_t)can_slider.slider_1.motor_temp));
-    put_u8(buf, 227, 0u); /* IsSensorOpenCircuit */
-    put_u8(buf, 228, 0u); /* padding backend idx++ */
-    put_u16(buf, 229, temp_x10_u16((int32_t)can_slider.slider_1.controller_temp));
-    put_u8(buf, 231, 0u);
+    /* ---- 225–232: MPPT Solar qua BlockAir.TempAlu1/2 (lưu DB SchargeBlockAirLog, tương thích dgt-iot.com.vn) ----
+     *   - TempAlu1.Value (÷10) = Điện áp tấm pin PV (0.1 V); IsOpen = 1 khi MPPT mất kết nối
+     *   - TempAlu2.Value (÷10) = Dòng sạc MPPT (0.1 A);      IsOpen = 1 khi MPPT có cờ lỗi bảo vệ */
+    put_u16(buf, 225, mppt.online ? mppt.pv_volt_dV : 0u);
+    put_u8(buf, 227, mppt.online ? 0u : 1u);
+    put_u8(buf, 228, 0u);
+    put_u16(buf, 229, mppt.online ? mppt.chg_curr_dA : 0u);
+    put_u8(buf, 231, (mppt.online && (mppt.fault_flags != 0u)) ? 1u : 0u);
     put_u8(buf, 232, 0u);
 
     /* ---- 233–236: TempColdWater.Value÷10 = IMD+ kΩ; IsOpen KHÔNG chứa số ---- */
@@ -350,7 +365,7 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
         put_u8(buf, 240, 0u);
     }
 
-    /* ---- 241–245: relay + sóng + IMD measure + cờ ---- */
+    /* ---- 241–245: relay (b0..5 VCU/BMS, b6..15 MPPT metadata lưu DB RelayOutputCode) + sóng + IMD + cờ ---- */
     {
         uint16_t relay = 0;
         if (bms.swSta.chgMOS)                 relay |= (1u << 0); /* Charge */
@@ -359,6 +374,27 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
         if (vcu_ctx.outputs.contactor_on)     relay |= (1u << 3); /* PreDischarge = tiếp điểm thực */
         if (vcu_ctx.inputs.KSI)               relay |= (1u << 4); /* AirCondition = chìa khóa */
         if (!vcu_ctx.outputs.disable_motor)   relay |= (1u << 5); /* OutSpeak = motor enable */
+
+        /* Bit 6 (0x0040): Đánh dấu khung VCU có tích hợp MPPT Đợt 2 (phân biệt bản ghi DB cũ) */
+        relay |= (1u << 6);
+        if (mppt.online) {
+            relay |= (1u << 7); /* Bit 7: MPPT Online trên RS485 A2/B2 */
+            uint16_t mode_code = 1u; /* 1 = Standby (Chờ nắng) */
+            if ((mppt.status_flags & MPPT_FLAG_MPPT_TRACKING) != 0u)      mode_code = 2u;
+            else if ((mppt.status_flags & MPPT_FLAG_FAST_CHG) != 0u)      mode_code = 3u;
+            else if ((mppt.status_flags & MPPT_FLAG_EQUALIZE_CHG) != 0u)  mode_code = 4u;
+            else if ((mppt.status_flags & MPPT_FLAG_FLOAT_CHG) != 0u)     mode_code = 5u;
+            else if ((mppt.status_flags & MPPT_FLAG_PV_VOLT_LOW) != 0u)   mode_code = 6u;
+            else if (mppt.power_W >= 15u)                                 mode_code = 2u;
+            relay |= (uint16_t)((mode_code & 0x07u) << 8); /* Bits 8..10: Chế độ sạc MPPT */
+
+            /* Bits 11..15: 5 cờ lỗi bảo vệ phần cứng MPPT */
+            if ((mppt.fault_flags & MPPT_FLAG_ERR_INT_OVERTEMP) != 0u) relay |= (1u << 11);
+            if ((mppt.fault_flags & MPPT_FLAG_ERR_BAT_OVERTEMP) != 0u) relay |= (1u << 12);
+            if ((mppt.fault_flags & MPPT_FLAG_ERR_DC_LOAD_OC)   != 0u) relay |= (1u << 13);
+            if ((mppt.fault_flags & MPPT_FLAG_ERR_PV_OVERVOLT)  != 0u) relay |= (1u << 14);
+            if ((mppt.fault_flags & MPPT_FLAG_ERR_CHG_OVERVOLT) != 0u) relay |= (1u << 15);
+        }
         put_u16(buf, 241, relay);
     }
     put_u8(buf, 243, Sim_SignalQuanlityPercent());
@@ -398,7 +434,8 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
         put_u8(buf, 268, 0u);
         put_u8(buf, 269, 0u);
     }
-    put_u32(buf, 270, 0u); /* Ipump — không dùng (backend UInt32/1000, mất dấu) */
+    /* Byte 270..273 (Ipump -> Backend UInt32 / 1000.0f): Tổng sản lượng điện mặt trời Wh -> kWh (0.001 kWh) */
+    put_u32(buf, 270, mppt.ever_seen ? mppt.total_energy_Wh : 0u);
 
     /* ---- 274–348: backend hiện tại KHÔNG đọc (trừ IsBatteryLock nếu FW≥1.0.17) ----
      * Không dùng làm đường truyền chính. Giữ 0.
@@ -415,6 +452,40 @@ uint32_t Boat_Frame_Ping_Complete(uint8_t *buf, uint32_t size)
     return SCHARGE_FRAME_SIZE;
 }
 
+uint8_t Boat_EncodeLegacyEventDetailByte(uint8_t event_code, uint32_t event_data)
+{
+    if (event_data == 0u) {
+        return 0u; /* 0 = OFF / Số N / Đã hết lỗi (Cleared) */
+    }
+
+    if ((event_code == (uint8_t)Error_BMS) ||
+        (event_code == (uint8_t)Error_Driver) ||
+        (event_code == (uint8_t)Error_MPPT)) {
+        /* Mã hóa vị trí bit lỗi thấp nhất (1..32); bật bit 7 (0x80) nếu đồng thời có nhiều lỗi */
+        uint8_t first_bit = 0u;
+        for (uint8_t b = 0u; b < 32u; b++) {
+            if ((event_data & (1UL << b)) != 0UL) {
+                first_bit = (uint8_t)(b + 1u);
+                break;
+            }
+        }
+        if ((event_data & (event_data - 1UL)) != 0UL) {
+            first_bit |= 0x80u;
+        }
+        return first_bit;
+    }
+
+    if (event_code == (uint8_t)Sudden_Acceleration) {
+        uint32_t rpm_div100 = (event_data + 50u) / 100u;
+        if (rpm_div100 == 0u) {
+            rpm_div100 = 1u;
+        }
+        return (rpm_div100 > 255u) ? 255u : (uint8_t)rpm_div100;
+    }
+
+    return (event_data > 254u) ? 255u : (uint8_t)event_data;
+}
+
 uint32_t Boat_Frame_Event(uint8_t *buf, uint32_t size)
 {
     if (size < 8u)
@@ -425,7 +496,200 @@ uint32_t Boat_Frame_Event(uint8_t *buf, uint32_t size)
         return 0;
 
     memcpy(buf, item_log.date_time, 6u);
-    buf[6] = 0u;
+    buf[6] = Boat_EncodeLegacyEventDetailByte((uint8_t)item_log.event, item_log.event_data);
     buf[7] = (uint8_t)item_log.event;
     return 8u;
+}
+
+uint32_t Boat_Frame_Event_FromRecord(const event_sync_record_t *rec, uint8_t *buf, uint32_t size)
+{
+    if ((rec == NULL) || (buf == NULL) || (size < 8u)) {
+        return 0u;
+    }
+    memcpy(buf, rec->date_time, 6u);
+    buf[6] = Boat_EncodeLegacyEventDetailByte(rec->event_code, rec->event_data);
+    buf[7] = rec->event_code;
+    return 8u;
+}
+
+static const char *bf_event_code_name(uint8_t ev)
+{
+    switch ((e_event_log_t)ev) {
+    case Pow_Status_Driver:        return "POW_DRIVER";
+    case Error_BMS:                return "ERROR_BMS";
+    case Error_Driver:             return "ERROR_DRIVER";
+    case ChDirection_Motor:        return "MOTOR_DIR";
+    case Sudden_Acceleration:      return "SUDDEN_ACCEL";
+    case Motor_Status:             return "MOTOR_ENABLE";
+    case ChStatus_GPS:             return "GPS_STATE";
+    case ChState_VCU:              return "VCU_STATE";
+    case Error_MPPT:               return "ERROR_MPPT";
+    case Evt_System_Boot:          return "SYS_BOOT";
+    case Evt_Net_LinkChg:          return "NET_LINK";
+    case Evt_Queue_Full:           return "QUEUE_FULL";
+    default:                       return "EVT_OTHER";
+    }
+}
+
+uint32_t Boat_Frame_EventV2_Json(char *buf, uint32_t size,
+                                 const event_sync_record_t *rec, uint8_t dup)
+{
+    if ((buf == NULL) || (size == 0u) || (rec == NULL)) {
+        return 0u;
+    }
+
+    char ts_str[32];
+    if (rec->time_quality != 0u) {
+        (void)snprintf(ts_str, sizeof(ts_str), "20%02u-%02u-%02uT%02u:%02u:%02u+07:00",
+                       (unsigned)(rec->date_time[5] % 100u),
+                       (unsigned)rec->date_time[4],
+                       (unsigned)rec->date_time[3],
+                       (unsigned)rec->date_time[2],
+                       (unsigned)rec->date_time[1],
+                       (unsigned)rec->date_time[0]);
+    } else {
+        (void)snprintf(ts_str, sizeof(ts_str), "UPTIME_%lus", (unsigned long)rec->uptime_s);
+    }
+
+    int n = snprintf(buf, size,
+        "{\"v\":2,\"type\":\"event\",\"dev\":%lu,\"fw\":\"%s\","
+        "\"evt_id\":\"%lu-%lu-%lu\",\"boot\":%lu,\"seq\":%lu,"
+        "\"ts\":\"%s\",\"tq\":%u,\"up_s\":%lu,"
+        "\"src\":%u,\"code\":%u,\"name\":\"%s\","
+        "\"prev\":%lu,\"val\":%lu,\"dup\":%u}",
+        (unsigned long)ID_DEVICE,
+        APP_VERSION,
+        (unsigned long)ID_DEVICE,
+        (unsigned long)rec->boot_session_id,
+        (unsigned long)rec->event_seq,
+        (unsigned long)rec->boot_session_id,
+        (unsigned long)rec->event_seq,
+        ts_str,
+        (unsigned)rec->time_quality,
+        (unsigned long)rec->uptime_s,
+        (unsigned)rec->source,
+        (unsigned)rec->event_code,
+        bf_event_code_name(rec->event_code),
+        (unsigned long)rec->prev_data,
+        (unsigned long)rec->event_data,
+        dup ? 1u : 0u);
+
+    if ((n <= 0) || ((uint32_t)n >= size)) {
+        return 0u;
+    }
+    return (uint32_t)n;
+}
+
+uint32_t Boat_Frame_TelemetryV2_Json(char *buf, uint32_t size)
+{
+    if ((buf == NULL) || (size == 0u)) {
+        return 0u;
+    }
+
+    realtime_t ts;
+    bool has_real_date = Boat_GetEffectiveTime(&ts);
+    uint32_t up_s = HAL_GetTick() / 1000u;
+
+    Can_Slider_Snapshot_t d1;
+    trip_snapshot_t trip;
+    event_sync_snapshot_t d3;
+    sd_logger_diag_t sd_d;
+    gnss_diag_info_t gps_d;
+    mppt_snapshot_t mppt;
+
+    Can_Slider_CaptureSnapshot(&d1);
+    TripManager_CaptureSnapshot(&trip);
+    EventSync_CaptureSnapshot(&d3);
+    SDLogger_GetDiag(&sd_d);
+    GNSS_GetDiagInfo(&gps_d);
+    MpptMaster_CaptureSnapshot(&mppt);
+
+    char ts_str[32];
+    if (has_real_date) {
+        (void)snprintf(ts_str, sizeof(ts_str), "20%02u-%02u-%02uT%02u:%02u:%02u+07:00",
+                       (unsigned)(ts.year % 100u), (unsigned)ts.month, (unsigned)ts.day,
+                       (unsigned)ts.hour, (unsigned)ts.minute, (unsigned)ts.sec);
+    } else {
+        (void)snprintf(ts_str, sizeof(ts_str), "UPTIME_%lus", (unsigned long)up_s);
+    }
+
+    const int32_t bms_v_x10 = (int32_t)(bms.batt1.voltage_V * 10.0f + 0.5f);
+    const int32_t bms_a_x10 = (int32_t)(bms.batt1.current_A * 10.0f + ((bms.batt1.current_A >= 0.0f) ? 0.5f : -0.5f));
+    const int32_t drv_v_x10 = (int32_t)(can_slider.slider_2.battery_voltage * 10.0f + 0.5f);
+    const int32_t drv_a_x10 = (int32_t)(can_slider.slider_2.dc_current * 10.0f + ((can_slider.slider_2.dc_current >= 0.0f) ? 0.5f : -0.5f));
+    const uint32_t pos_k = (IMD_GetRisoPosOhm() + 500u) / 1000u;
+    const uint32_t neg_k = (IMD_GetRisoNegOhm() + 500u) / 1000u;
+
+    int n = snprintf(buf, size,
+        "{\"v\":2,\"type\":\"telemetry\",\"dev\":%lu,\"fw\":\"%s\",\"boot\":%lu,"
+        "\"ts\":\"%s\",\"tq\":%u,\"up_s\":%lu,"
+        "\"gps\":{\"st\":%u,\"sats\":%u,\"lat\":%ld,\"lon\":%ld,\"sog_x100\":%u,\"cog_x100\":%u},"
+        "\"bms\":{\"conn\":%u,\"v_x10\":%ld,\"a_x10\":%ld,\"soc\":%u,\"cmax\":%u,\"cmin\":%u,\"t\":%d,\"err\":%lu},"
+        "\"drv\":{\"qf\":%u,\"v_x10\":%ld,\"a_x10\":%ld,\"rpm\":%u,\"thr\":%u,\"dir\":%u,\"brk\":%u,\"tc\":%d,\"tm\":%d,\"err\":%lu},"
+        "\"io\":{\"vcu\":%u,\"ksi\":%u,\"ct\":%u,\"men\":%u},"
+        "\"mppt\":{\"st\":\"%s\",\"pv_x10\":%u,\"v_x10\":%u,\"a_x10\":%u,\"pwr_w\":%lu,\"t\":%d,\"flg\":%u,\"wh\":%lu},"
+        "\"imd\":{\"pos_k\":%lu,\"neg_k\":%lu,\"flt\":%u},"
+        "\"comm\":{\"csq\":%u,\"mqtt\":%u,\"tls\":0,\"sd\":%u,\"pend\":%lu,\"drop\":%lu,\"qfull\":%u},"
+        "\"trip\":{\"id\":%lu,\"st\":%u,\"dist_m\":%lu,\"dur_s\":%lu,\"wh_km_valid\":0,\"wh_km\":0,\"solar_wh\":%lu}}",
+        (unsigned long)ID_DEVICE,
+        APP_VERSION,
+        (unsigned long)d3.boot_session_id,
+        ts_str,
+        has_real_date ? 1u : 0u,
+        (unsigned long)up_s,
+        (unsigned)gpsData.state,
+        (unsigned)gps_d.satellites,
+        (long)gpsData.latitude,
+        (long)gpsData.longitude,
+        (unsigned)gpsData.sog,
+        (unsigned)gpsData.cog,
+        (bms.batt1.voltage_V > 0.0f) ? 1u : 0u,
+        (long)bms_v_x10,
+        (long)bms_a_x10,
+        (unsigned)bms.batt1.soc_percent,
+        (unsigned)bms.cellVolt.max_cell_mV,
+        (unsigned)bms.cellVolt.min_cell_mV,
+        (int)bms.cellTemp.avg_temp_C,
+        (unsigned long)bms.bmsErrInfo.raw,
+        (unsigned)d1.quality_flags,
+        (long)drv_v_x10,
+        (long)drv_a_x10,
+        (unsigned)can_slider.slider_1.motor_rpm,
+        (unsigned)d1.thr_raw_report,
+        (unsigned)d1.dir_state,
+        (unsigned)d1.brake_state,
+        (int)can_slider.slider_1.controller_temp,
+        (int)can_slider.slider_1.motor_temp,
+        (unsigned long)can_slider.effective_error_code,
+        (unsigned)VCU_StateGet(),
+        vcu_ctx.inputs.KSI ? 1u : 0u,
+        vcu_ctx.outputs.contactor_on ? 1u : 0u,
+        vcu_ctx.outputs.disable_motor ? 0u : 1u,
+        mppt.online ? ((mppt.fault_flags != 0u) ? "fault" : "online") : "offline",
+        (unsigned)mppt.pv_volt_dV,
+        (unsigned)mppt.chg_volt_dV,
+        (unsigned)mppt.chg_curr_dA,
+        (unsigned long)mppt.power_W,
+        (int)mppt.module_temp_C,
+        (unsigned)mppt.status_flags,
+        (unsigned long)mppt.total_energy_Wh,
+        (unsigned long)pos_k,
+        (unsigned long)neg_k,
+        (IMD_IsPosFault() || IMD_IsNegFault() || IMD_IsMeasureFault()) ? 1u : 0u,
+        (unsigned)Sim_SignalQuanlityPercent(),
+        IsSimConnectedServer() ? 1u : 0u,
+        (unsigned)sd_d.mount_state,
+        (unsigned long)d3.events_pending,
+        (unsigned long)d3.events_dropped,
+        ((d3.flags & EVT_SYNC_FLAG_QUEUE_FULL) != 0u) ? 1u : 0u,
+        (unsigned long)trip.trip_id,
+        (unsigned)trip.trip_state,
+        (unsigned long)trip.dist_m,
+        (unsigned long)trip.duration_s,
+        (unsigned long)mppt.total_energy_Wh);
+
+    if ((n <= 0) || ((uint32_t)n >= size)) {
+        return 0u;
+    }
+    return (uint32_t)n;
 }

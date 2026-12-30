@@ -15,9 +15,11 @@
 #include "gnss_uart_dma.h"
 #include "gps_rmc.h"
 #include "sd_logger.h"
+#include "event_sync.h"
 #include "sdcard_spi.h"
 #include "sim.h"
 #include "trip_manager.h"
+#include "mppt_master.h"
 
 gps_data_t gpsData = {0};
 static uint8_t s_eeprom_present = 0u;
@@ -160,10 +162,40 @@ bool BoatEventLog_PushFromOffline(const boat_event_log_t *ev)
     return (q_push(&queueEventLog, &copy) != 0u);
 }
 
-void BoatEventLog_Write(e_event_log_t event,uint32_t event_data)
+static event_sync_source_t boat_event_source(e_event_log_t ev)
+{
+    switch (ev) {
+    case Error_BMS:           return EVT_SRC_BMS;
+    case Error_MPPT:          return EVT_SRC_MPPT;
+    case Error_Driver:
+    case ChDirection_Motor:
+    case Sudden_Acceleration: return EVT_SRC_DRIVER;
+    case ChStatus_GPS:        return EVT_SRC_GPS;
+    case Pow_Status_Driver:
+    case Motor_Status:
+    case ChState_VCU:         return EVT_SRC_VCU;
+    case Evt_System_Boot:
+    case Evt_Queue_Full:      return EVT_SRC_SYSTEM;
+    case Evt_Net_LinkChg:     return EVT_SRC_NET;
+    default:                  return EVT_SRC_CAN_DIAG;
+    }
+}
+
+static bool boat_event_is_critical(e_event_log_t ev, uint32_t val)
+{
+    if ((ev == Error_BMS) || (ev == Error_Driver) || (ev == Error_MPPT)) {
+        return (val != 0u);
+    }
+    return (ev == Pow_Status_Driver) || (ev == ChState_VCU);
+}
+
+void BoatEventLog_WriteEx(e_event_log_t event, uint32_t event_data, uint32_t prev_data)
 {
     realtime_t ts;
     bool has_real_date = Boat_GetEffectiveTime(&ts);
+    uint32_t uptime_s  = HAL_GetTick() / 1000u;
+    event_sync_source_t src = boat_event_source(event);
+    bool critical = boat_event_is_critical(event, event_data);
 
     id_rom_event_log++;
     boat_package_event_log_t item;
@@ -172,25 +204,38 @@ void BoatEventLog_Write(e_event_log_t event,uint32_t event_data)
     item.log.event      = event;
     item.log.event_data = event_data;
 
-    /* 1. Luôn ghi tức thời dòng sự kiện rõ nghĩa vào EVENTS.CSV trên thẻ SD */
-    SDLogger_EnqueueCsvEvent(event, event_data, &ts, has_real_date);
+    /* 1. Đưa vào hàng đợi đồng bộ bền vững Đợt 3 (SD EVT_Q.BIN A/B + CRC32, Peek/Commit theo PUBACK).
+     *    KHÔNG bypass thẳng sang RAM dễ mất khi đang online — luôn lưu bền vững trước khi gửi khi có SD! */
+    event_sync_record_t sync_rec;
+    memset(&sync_rec, 0, sizeof(sync_rec));
+    bool queued_ok = EventSync_Enqueue((uint8_t)event, event_data, prev_data, src,
+                                       &ts, has_real_date, uptime_s, critical, &sync_rec);
 
-    /* 2. Đẩy sự kiện lên MQTT (hoặc lưu đệm offline EVT_Q.BIN trên thẻ SD nếu đang mất mạng 4G) */
-    if (IsSimConnectedServer() && !q_isFull(&queueEventLog)) {
-        q_push(&queueEventLog, &item.log);
-    } else if (SDCard_IsReadyForFs() || SDCard_IsBusy()) {
-        (void)SDLogger_EnqueueOfflineMqttEvent(&item.log);
-    } else {
-        /* Dự phòng khi không cắm thẻ SD: vẫn đẩy vào queue RAM + EEPROM */
-        q_push(&queueEventLog, &item.log);
-        if (s_eeprom_present) {
-            adrCurrentRom_EventLog += SIZE_PACKED_EVENT_LOG;
-            if (adrCurrentRom_EventLog >= MAX_ADR_EVENT_LOG) {
-                adrCurrentRom_EventLog = ADR_EVENT_LOG_BASE;
-            }
-            ExRom_SaveParam_WithCRC16(adrCurrentRom_EventLog, (uint8_t *)&item, sizeof(item));
-        }
+    /* 2. Luôn ghi dòng sự kiện đầy đủ (kèm BootID, EventSeq, TimeQ, Source, Prev) vào EVENTS.CSV độc lập */
+    SDLogger_EnqueueCsvEventEx(event, event_data, prev_data, (uint8_t)src,
+                               sync_rec.boot_session_id, sync_rec.event_seq,
+                               &ts, has_real_date);
+
+    /* Nếu hàng đợi đầy (không ghi đè im lặng), ghi cảnh báo rõ vào EVENTS.CSV để hậu kiểm */
+    if (!queued_ok) {
+        SDLogger_EnqueueCsvEventEx(Evt_Queue_Full, EventSync_GetPendingCount(), (uint32_t)event,
+                                   (uint8_t)EVT_SRC_SYSTEM, EventSync_GetBootSessionId(), 0u,
+                                   &ts, has_real_date);
     }
+
+    /* 3. Dự phòng EEPROM khi không cắm thẻ SD */
+    if (!SDCard_IsReadyForFs() && !SDCard_IsBusy() && s_eeprom_present) {
+        adrCurrentRom_EventLog += SIZE_PACKED_EVENT_LOG;
+        if (adrCurrentRom_EventLog >= MAX_ADR_EVENT_LOG) {
+            adrCurrentRom_EventLog = ADR_EVENT_LOG_BASE;
+        }
+        ExRom_SaveParam_WithCRC16(adrCurrentRom_EventLog, (uint8_t *)&item, sizeof(item));
+    }
+}
+
+void BoatEventLog_Write(e_event_log_t event,uint32_t event_data)
+{
+    BoatEventLog_WriteEx(event, event_data, 0u);
 }
 
 static void boat_fill_trip_clock(trip_clock_t *clk)
@@ -269,10 +314,10 @@ void BoatTrip_MainTask(void)
     TripManager_Task(now, ign, &clk);
 }
 
-// kiểm tra dữ liệu bộ nhớ queue
+// kiểm tra dữ liệu bộ nhớ queue (ưu tiên hàng đợi bền vững Đợt 3 EventSync)
 uint8_t IsHaveMsgQueueBoatEventLog(void)
 {
-    return q_getCount(&queueEventLog)>0?true:false;
+    return (EventSync_HasPendingToSend() || (q_getCount(&queueEventLog) > 0u)) ? true : false;
 }
 
 // kiểm tra xem ROM còn item nào không
@@ -461,43 +506,67 @@ void BoatEventUpdate(void)
     Dot1_CanSliderObserveTask();
 
     if (current_event_data.pow_status != vcu_ctx.outputs.contactor_on) {
+        uint32_t prev = current_event_data.pow_status;
         current_event_data.pow_status = vcu_ctx.outputs.contactor_on;
-        BoatEventLog_Write(Pow_Status_Driver, current_event_data.pow_status);
+        BoatEventLog_WriteEx(Pow_Status_Driver, current_event_data.pow_status, prev);
         inputReg[ADR_INPUT_EVENT_POWER_STATUS] = current_event_data.pow_status;
     }
     if (current_event_data.err_bms != bms.bmsErrInfo.raw) {
+        uint32_t prev = current_event_data.err_bms;
         current_event_data.err_bms = bms.bmsErrInfo.raw;
-        BoatEventLog_Write(Error_BMS, current_event_data.err_bms);
+        BoatEventLog_WriteEx(Error_BMS, current_event_data.err_bms, prev);
     }
     if (current_event_data.err_driver != can_slider.effective_error_code) {
+        uint32_t prev = current_event_data.err_driver;
         current_event_data.err_driver = can_slider.effective_error_code;
-        BoatEventLog_Write(Error_Driver, current_event_data.err_driver);
+        BoatEventLog_WriteEx(Error_Driver, current_event_data.err_driver, prev);
     }
     if (current_event_data.motor_direc != can_slider.motor_direc) {
+        uint32_t prev = current_event_data.motor_direc;
         current_event_data.motor_direc = can_slider.motor_direc;
-        BoatEventLog_Write(ChDirection_Motor, current_event_data.motor_direc);
+        BoatEventLog_WriteEx(ChDirection_Motor, current_event_data.motor_direc, prev);
         inputReg[ADR_INPUT_EVENT_GEAR_STATUS] = current_event_data.motor_direc;
     } 
     if (can_slider.rpm_accel > 500 && current_event_data.rpm_accel != can_slider.rpm_accel) {
+        uint32_t prev = current_event_data.rpm_accel;
         current_event_data.rpm_accel = can_slider.rpm_accel;
-        BoatEventLog_Write(Sudden_Acceleration, current_event_data.rpm_accel);
+        BoatEventLog_WriteEx(Sudden_Acceleration, current_event_data.rpm_accel, prev);
         inputReg[ADR_INPUT_EVENT_SUDDEN_ACCELERATION] = current_event_data.rpm_accel;
     }
     if (current_event_data.motor_status != vcu_ctx.outputs.disable_motor) {
+        uint32_t prev = !current_event_data.motor_status;
         current_event_data.motor_status = vcu_ctx.outputs.disable_motor;
-        BoatEventLog_Write(Motor_Status, !current_event_data.motor_status);
+        BoatEventLog_WriteEx(Motor_Status, !current_event_data.motor_status, prev);
         inputReg[ADR_INPUT_EVENT_MOTOR_STATUS] = !current_event_data.motor_status;
     }
     if (current_event_data.gps_status != gpsData.state) {
+        uint32_t prev = current_event_data.gps_status;
         current_event_data.gps_status = gpsData.state;
-        BoatEventLog_Write(ChStatus_GPS, current_event_data.gps_status);
+        BoatEventLog_WriteEx(ChStatus_GPS, current_event_data.gps_status, prev);
         inputReg[ADR_INPUT_EVENT_GPS_STATUS] = current_event_data.gps_status;
     }
     const uint32_t vcu_state_u32 = (uint32_t)VCU_StateGet();
     if (current_event_data.vcu_state != vcu_state_u32) {
+        uint32_t prev = current_event_data.vcu_state;
         current_event_data.vcu_state = vcu_state_u32;
-        BoatEventLog_Write(ChState_VCU, current_event_data.vcu_state);
+        BoatEventLog_WriteEx(ChState_VCU, current_event_data.vcu_state, prev);
         inputReg[ADR_INPUT_EVENT_VCU_STATUS] = current_event_data.vcu_state;
+    }
+
+    /* Theo dõi lỗi bảo vệ & đứt/hồi phục truyền thông RS485 MPPT (Header A2/B2):
+     * bit 0..5 = cờ lỗi phần cứng MPPT (MPPT_ALARM_FAULT_MASK), bit 6 (0x40) = mất kết nối sau khi đã online */
+    {
+        mppt_snapshot_t mppt_ev;
+        MpptMaster_CaptureSnapshot(&mppt_ev);
+        uint32_t mppt_err = (uint32_t)mppt_ev.fault_flags;
+        if (mppt_ev.ever_seen && !mppt_ev.online) {
+            mppt_err |= 0x0040UL;
+        }
+        if (current_event_data.err_mppt != mppt_err) {
+            uint32_t prev = current_event_data.err_mppt;
+            current_event_data.err_mppt = mppt_err;
+            BoatEventLog_WriteEx(Error_MPPT, mppt_err, prev);
+        }
     }
 }
 

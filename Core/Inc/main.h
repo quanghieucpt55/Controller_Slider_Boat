@@ -38,7 +38,8 @@ extern "C" {
 /* USER CODE BEGIN ET */
 extern CAN_HandleTypeDef hcan1;  /* Driver: PD0=RX, PD1=TX */
 extern CAN_HandleTypeDef hcan2;  /* BMS: PB5=RX, PB6=TX */
-extern UART_HandleTypeDef huart2; /* RS485 Modbus: PD5=TX, PD6=RX */
+extern UART_HandleTypeDef huart1; /* RS485 MPPT (A2/B2): PA9=TX, PA10=RX */
+extern UART_HandleTypeDef huart2; /* RS485 Modbus (A1/B1): PD5=TX, PD6=RX */
 extern UART_HandleTypeDef huart6; /* SIM 4G: PC6=TX, PC7=RX */
 extern UART_HandleTypeDef huart3; /* GPS L70: PB10=TX, PB11=RX */
 extern I2C_HandleTypeDef hi2c1;   /* IMD ADS1115: PB8=SCL, PB9=SDA */

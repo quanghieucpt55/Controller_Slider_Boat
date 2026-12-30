@@ -14,6 +14,9 @@
 #include "sim_io.h"
 #include "remote_firmware.h"
 #include "VCU_State.h"
+#include "event_sync.h"
+#include "boat_log.h"
+#include "sd_logger.h"
 
 #define CMNET "\"APN\""
 
@@ -83,6 +86,33 @@ static uint8_t simConvQiopenUrcFail         = 0u;
 
 static void Sim_PollAtResponses(void);
 static uint8_t simNoSimStreak = 0u; /* số lần liên tiếp chưa nhận lại SIM để kích CFUN=0/1 hoặc CFUN=1,1 */
+
+/* ĐỢT 3: Theo dõi khớp chính xác packet_id cho PUBACK và trạng thái liên kết 4G/MQTT */
+static uint16_t simExpectedPubackId   = 0u;
+static uint8_t  simPubackMatched      = 0u;
+static uint8_t  simEventTimeoutStreak = 0u;
+static uint8_t  simPrevLinkUp         = 0u;
+
+static void Sim_NotifyLinkState(bool connected)
+{
+    uint32_t now_ms = HAL_GetTick();
+    EventSync_OnLinkStateChanged(connected, now_ms);
+
+    uint8_t next_up = connected ? 1u : 0u;
+    if (simPrevLinkUp != next_up) {
+        realtime_t ts;
+        bool has_date = Boat_GetEffectiveTime(&ts);
+        SDLogger_EnqueueCsvEventEx(Evt_Net_LinkChg,
+                                   (uint32_t)next_up,
+                                   (uint32_t)simPrevLinkUp,
+                                   (uint8_t)EVT_SRC_NET,
+                                   EventSync_GetBootSessionId(),
+                                   0u,
+                                   &ts,
+                                   has_date);
+        simPrevLinkUp = next_up;
+    }
+}
 
 
 #define BUFFER_UART_SIZE 800
@@ -225,7 +255,25 @@ void Sim_MqttMsgHandle(lwmqtt_message_t * msg)
         }
         break;
         case LWMQTT_PUBACK_PACKET:
-            SIM_HaveAck = 1;
+            if (msgType == SIM_MESSAGE_TYPE_EVENT) {
+                /* CHỈ commit khi packet_id của PUBACK khớp chính xác gói sự kiện đang chờ */
+                if (EventSync_OnPuback(msg->id, HAL_GetTick())) {
+                    simPubackMatched = 1u;
+                    SIM_HaveAck = 1u;
+                }
+            } else if (msgType == SIM_MESSAGE_TYPE_BACKUP) {
+                /* Đẩy bù quỹ đạo 30s trên scharge/backup/<ID>: khớp đúng packet_id mới commit */
+                if (TelemBackfill_OnPuback(msg->id, HAL_GetTick())) {
+                    simPubackMatched = 1u;
+                    SIM_HaveAck = 1u;
+                }
+            } else {
+                /* Ping: cũng kiểm tra khớp packet_id để không nhận nhầm PUBACK trễ */
+                if ((simExpectedPubackId == 0u) || (msg->id == simExpectedPubackId)) {
+                    simPubackMatched = 1u;
+                    SIM_HaveAck = 1u;
+                }
+            }
             break;
         case LWMQTT_PUBREC_PACKET:
         case LWMQTT_PUBREL_PACKET:
@@ -1307,6 +1355,7 @@ int Sim_Disconnect(void)
 {
     simStatus=Sim_Disconnected_Status;
     simQiopenPending=0u;
+    Sim_NotifyLinkState(false);
 	switch (simStep)
 	{
 		case 0:
@@ -1460,6 +1509,7 @@ void Sim_MqttDecodeMsg(void)
                 simStatus = Sim_NoSim_Status;
                 sim_signal_quanlity = 0u;
                 simTransparentMode = 0u;
+                Sim_NotifyLinkState(false);
                 Sim1_CountToStepTo(COUNT_SIM_DISCONNECT, 0);
                 return;
             }
@@ -1467,6 +1517,7 @@ void Sim_MqttDecodeMsg(void)
             {
                 sim_signal_quanlity = 0u;
                 simTransparentMode = 0u;
+                Sim_NotifyLinkState(false);
                 Sim1_CountToStepTo(COUNT_SIM_DISCONNECT, 0);
                 return;
             }
@@ -1480,10 +1531,12 @@ int Sim_MqttComunication(void)
 {
     if(IsFindNewID())// tìm thấy ID mới ->disconnect đế sub lại
     {
+        Sim_NotifyLinkState(false);
         Sim1_CountToStepTo(COUNT_SIM_DISCONNECT,0);
         return 1;
     }
     simStatus=Sim_Connected_Status;
+    Sim_NotifyLinkState(true);
     Client_PublishBoat_ResponseRemote(&c_gprs);
     Client_PublishFirm_ResponseRemote(&c_gprs);
 
@@ -1508,60 +1561,100 @@ int Sim_MqttComunication(void)
             }
             if(Wait(simCycleSend)||simRequireSendImmediate)
             {
+                /* Ưu tiên 1: Gói Live hiện tại (scharge/log/<ID>) */
                 msgType=SIM_MESSAGE_TYPE_PING;
                 if(simRequireSendImmediate)
                 {
                     simRequireSendImmediate=0;
                     simCycleSend=2;
                 }
-                SIM_HaveAck = 0;
+                SIM_HaveAck = 0u;
+                simPubackMatched = 0u;
+                simExpectedPubackId = 0u;
                 gprs_MsgMqtt.type = LWMQTT_NO_PACKET;
-                if (Client_Ping_Boat(&c_gprs))
+                if (Client_Ping_Boat_Ex(&c_gprs, &simExpectedPubackId))
                 {
                     NextStep();
                 }
             } else {
-                msgType=SIM_MESSAGE_TYPE_EVENT;
-                SIM_HaveAck = 0;
+                SIM_HaveAck = 0u;
+                simPubackMatched = 0u;
+                simExpectedPubackId = 0u;
                 gprs_MsgMqtt.type = LWMQTT_NO_PACKET;
-                if (Client_PublishBoat_Event(&c_gprs))// gửi sự kiện
+
+                /* Ưu tiên 2: 100% sự kiện & cảnh báo bền vững (EVT_Q.BIN -> scharge/event/<ID>) */
+                msgType = SIM_MESSAGE_TYPE_EVENT;
+                if (Client_PublishBoat_Event_Ex(&c_gprs, HAL_GetTick(), &simExpectedPubackId)) {
                     NextStep();
+                } else {
+                    /* Ưu tiên 3: Rải điểm quỹ đạo bù 30s (TEL_Q.BIN -> scharge/backup/<ID>) khi đã hết sạch sự kiện */
+                    msgType = SIM_MESSAGE_TYPE_BACKUP;
+                    if (Client_PublishBoat_Backup_Ex(&c_gprs, HAL_GetTick(), &simExpectedPubackId)) {
+                        NextStep();
+                    }
+                }
             }
             break;
         case 2:
-            if(SIM_HaveAck || (Sim_CheckMsgMqtt(LWMQTT_PUBACK_PACKET)==CYRET_SUCCESS))
+            if(simPubackMatched)
             {
-                SIM_HaveAck = 0;
+                SIM_HaveAck = 0u;
+                simPubackMatched = 0u;
+                simExpectedPubackId = 0u;
+                simEventTimeoutStreak = 0u;
                 gprs_MsgMqtt.type = LWMQTT_NO_PACKET;
                 return -1;
             }
             else if(Wait(6))// đợi 6s cho mạng 4G
             {
-                // không có phản hồi từ phía server ,tiếp tục gửi thêm 1 lần nữa
-                SIM_HaveAck = 0;
+                SIM_HaveAck = 0u;
+                simPubackMatched = 0u;
+                simExpectedPubackId = 0u;
                 gprs_MsgMqtt.type = LWMQTT_NO_PACKET;
-            	if (msgType == SIM_MESSAGE_TYPE_PING) {
-                    if (Client_Ping_Boat(&c_gprs))
+                if (msgType == SIM_MESSAGE_TYPE_PING) {
+                    if (Client_Ping_Boat_Ex(&c_gprs, &simExpectedPubackId))
                         NextStep();
                     else
                         return -1;
                 } else if (msgType == SIM_MESSAGE_TYPE_EVENT) {
-                    if (Client_PublishBoat_Event(&c_gprs))// gửi sự kiện
-                        NextStep();
-                    else
-                        return -1;
+                    /* ĐỢT 3: KHÔNG xóa sự kiện khi quá hạn PUBACK — giữ read_idx & gửi lại với DUP=1 sau backoff */
+                    simEventTimeoutStreak++;
+                    if (simEventTimeoutStreak >= 2u) {
+                        simEventTimeoutStreak = 0u;
+                        EventSync_OnSendTimeout(HAL_GetTick(), true);
+                        Sim_NotifyLinkState(false);
+                        Sim1_CountToStepTo(COUNT_SIM_DISCONNECT, 0);
+                        return 1;
+                    }
+                    EventSync_OnSendTimeout(HAL_GetTick(), false);
+                    return -1;
+                } else if (msgType == SIM_MESSAGE_TYPE_BACKUP) {
+                    /* Tương tự: giữ nguyên read_idx của TEL_Q.BIN khi quá hạn PUBACK */
+                    simEventTimeoutStreak++;
+                    if (simEventTimeoutStreak >= 2u) {
+                        simEventTimeoutStreak = 0u;
+                        TelemBackfill_OnSendTimeout(HAL_GetTick(), true);
+                        Sim_NotifyLinkState(false);
+                        Sim1_CountToStepTo(COUNT_SIM_DISCONNECT, 0);
+                        return 1;
+                    }
+                    TelemBackfill_OnSendTimeout(HAL_GetTick(), false);
+                    return -1;
                 }
             }
             break;
         case 3:
-            if(SIM_HaveAck || (Sim_CheckMsgMqtt(LWMQTT_PUBACK_PACKET)==CYRET_SUCCESS))
+            if(simPubackMatched)
             {
-                SIM_HaveAck = 0;
+                SIM_HaveAck = 0u;
+                simPubackMatched = 0u;
+                simExpectedPubackId = 0u;
                 gprs_MsgMqtt.type = LWMQTT_NO_PACKET;
                 return -1;
             }
             else if(Wait(6))
             {
+                Sim_NotifyLinkState(false);
                 Sim1_CountToStepTo(COUNT_SIM_DISCONNECT,0);
                 return 1;
             }

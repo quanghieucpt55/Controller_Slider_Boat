@@ -23,6 +23,7 @@ enum e_event_log_t
     ChStatus_GPS,                  // Thay đổi trạng thái GPS
 
     ChState_VCU,                  // Thay đổi trạng thái VCU
+    Error_MPPT = 9,               // Lỗi bảo vệ hoặc mất/khôi phục kết nối bộ sạc MPPT Solar (A2/B2)
 
     /* ĐỢT 1: sự kiện chẩn đoán CAN Slider — CHỈ ghi EVENTS.CSV trên thẻ SD,
      * KHÔNG đẩy vào EEPROM / khung MQTT 8 byte (giữ nguyên định dạng mạng). */
@@ -36,6 +37,11 @@ enum e_event_log_t
     Evt_Driver_DirInvalid = 27,    // Chiều ngoài miền {0,1}: 1=vào, 0=ra
     Evt_Driver_RawErrChg = 28,     // Mã lỗi thô d[7] đổi (mã đã biết); value = mã mới
     Evt_Vcu_RelayCmd = 29,         // Lệnh rơ-le VCU đổi: b0 YPC b1 contactor b2 disable_motor
+
+    /* ĐỢT 3: sự kiện hộp đen hệ thống / mạng / hàng đợi — CHỈ ghi EVENTS.CSV trên thẻ SD */
+    Evt_System_Boot = 30,          // Khởi động VCU; value = reset_reason bitmask
+    Evt_Net_LinkChg = 31,          // Trạng thái MQTT 4G đổi: 1=Online, 0=Offline
+    Evt_Queue_Full = 32,           // Cảnh báo đầy hàng đợi sự kiện (không ghi đè im lặng)
 };
 
 /* Lưu dữ liệu của các event */
@@ -48,6 +54,7 @@ typedef struct {
     uint32_t motor_status;
     uint32_t gps_status;
     uint32_t vcu_state;
+    uint32_t err_mppt;
 } current_event_data_t;
 extern current_event_data_t current_event_data;
 
@@ -86,6 +93,7 @@ cystatus BoatEventLog_ReadPacket(boat_package_event_log_t * buf,uint8_t pos);
 
 void BoatEventLog_Init(void);
 void BoatEventLog_Write(e_event_log_t event,uint32_t event_data);
+void BoatEventLog_WriteEx(e_event_log_t event, uint32_t event_data, uint32_t prev_data);
 void BoatEventLog_Read(uint8_t * buf,uint32_t buf_size,
                         uint8_t pack_start,uint8_t pack_end);
 

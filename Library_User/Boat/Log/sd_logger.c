@@ -7,6 +7,8 @@
 #include "imd.h"
 #include "gnss_uart_dma.h"
 #include "sim.h"
+#include "boat_frame.h"
+#include "mppt_master.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -26,63 +28,69 @@
  *        đẩy vào hàng đợi gửi lên Server và thu gọn file khi đã gửi hết.
  */
 
-#define EVT_CSV_RING_SIZE        32u
-#define EVT_OFFLINE_RING_SIZE    32u
-#define EVT_Q_MAGIC              0x45565451UL  /* 'EVTQ' */
-#define EVT_Q_XOR_SALT           0xA5A55A5AUL
-#define EVT_Q_MAX_RECORDS        4096UL        /* Tối đa 4096 sự kiện offline (~45 KB) */
-#define EVT_Q_REPLAY_POLL_MS     500u
+#define EVT_CSV_RING_SIZE        48u
+#define EVT_Q_DATA_OFFSET        ((DWORD)(EVT_SYNC_HDR_SLOTS * sizeof(event_sync_hdr_t)))
+#define TEL_Q_DATA_OFFSET        ((DWORD)(EVT_SYNC_HDR_SLOTS * sizeof(telem_backfill_hdr_t)))
 
 typedef struct {
     realtime_t    ts;
     uint32_t      uptime_s;
     uint32_t      event_data;
+    uint32_t      prev_data;
+    uint32_t      boot_id;
+    uint32_t      event_seq;
     e_event_log_t event;
+    uint8_t       source;
     uint8_t       has_real_date;
 } sd_csv_evt_item_t;
-
-typedef struct {
-    uint32_t magic;
-    uint32_t write_idx;
-    uint32_t read_idx;
-    uint32_t checksum;
-} sd_evt_q_hdr_t;
 
 static FATFS              s_fatfs;
 static uint8_t            s_mount_state = SD_LOG_STATE_UNMOUNTED;
 static uint32_t           s_mounted_gen = 0u;
 static uint32_t           s_last_telem_tick = 0u;
-static uint32_t           s_last_replay_tick = 0u;
 static uint32_t           s_mount_retry_tick = 0u;
 
 static uint16_t           s_csv_write_cnt = 0u;
 static uint16_t           s_evt_write_cnt = 0u;
-static sd_evt_q_hdr_t     s_q_hdr = {0};
-static uint8_t            s_q_hdr_loaded = 0u;
+static uint16_t           s_csv_evt_drop_cnt = 0u;
+static uint8_t            s_boot_csv_logged = 0u;
 static uint8_t            s_trip_io_done = 0u;
 
-/* Ring buffer RAM cho EVENTS.CSV */
+/* Ring buffer RAM độc lập cho EVENTS.CSV (KHÔNG ảnh hưởng hàng đợi đồng bộ MQTT) */
 static sd_csv_evt_item_t  s_csv_evt_ring[EVT_CSV_RING_SIZE];
 static volatile uint8_t   s_csv_evt_head = 0u;
 static volatile uint8_t   s_csv_evt_tail = 0u;
 
-/* Ring buffer RAM đệm trước khi flush vào EVT_Q.BIN */
-static boat_event_log_t   s_off_evt_ring[EVT_OFFLINE_RING_SIZE];
-static volatile uint8_t   s_off_evt_head = 0u;
-static volatile uint8_t   s_off_evt_tail = 0u;
-
 static const char * const k_telem_csv_header =
     "DateTime,Uptime_s,VCU_State,BMS_V,BMS_A,SOC_pct,CellMax_mV,CellMin_mV,TempBMS_C,"
     "Drv_V,Drv_A,RPM,Gear,TempDrv_C,TempMot_C,ErrBMS_Hex,ErrDrv_Hex,"
-    "RisoPos_kOhm,RisoNeg_kOhm,GPS_Stat,Sats,Lat,Lon,Speed_kmh,SIM_Stat,Signal_pct,MQTT_OK\r\n";
+    "RisoPos_kOhm,RisoNeg_kOhm,GPS_Stat,Sats,Lat,Lon,Speed_kmh,SIM_Stat,Signal_pct,MQTT_OK,"
+    "TimeQ,BootID,ThrRaw,DirState,BrakeFb,CanQF_Hex,TripID,TripDist_m,EvtPending,"
+    "MpptOnline,PV_V,MpptChg_V,MpptChg_A,MpptPwr_W,MpptTemp_C,MpptWh,MpptStat_Hex\r\n";
 
 static const char * const k_event_csv_header =
-    "DateTime,Uptime_s,Event_Code,Event_Name,Value_Dec,Value_Hex\r\n";
+    "DateTime,Uptime_s,BootID,EventSeq,TimeQ,Source,Event_Code,Event_Name,Prev_Hex,Value_Dec,Value_Hex\r\n";
 
 static const char * const k_trip_csv_header =
     "TripID,EndReason,StartTime,StartTimeQ,EndTime,EndTimeQ,"
     "StartLat,StartLon,LastLat,LastLon,LastPosUptime_s,"
     "Dist_m,Duration_s,Moving_s,GpsLost_s,Flags_Hex\r\n";
+
+static const char *sd_event_source_name(uint8_t src)
+{
+    switch ((event_sync_source_t)src) {
+    case EVT_SRC_VCU:      return "VCU";
+    case EVT_SRC_BMS:      return "BMS";
+    case EVT_SRC_DRIVER:   return "DRIVER";
+    case EVT_SRC_GPS:      return "GPS";
+    case EVT_SRC_IMD:      return "IMD";
+    case EVT_SRC_SYSTEM:   return "SYS";
+    case EVT_SRC_CAN_DIAG: return "CAN_D1";
+    case EVT_SRC_NET:      return "NET";
+    case EVT_SRC_MPPT:     return "MPPT";
+    default:               return "OTHER";
+    }
+}
 
 static const char *sd_event_name(e_event_log_t ev)
 {
@@ -95,6 +103,7 @@ static const char *sd_event_name(e_event_log_t ev)
     case Motor_Status:        return "MOTOR_ENABLE";
     case ChStatus_GPS:        return "GPS_STATE";
     case ChState_VCU:         return "VCU_STATE";
+    case Error_MPPT:          return "ERROR_MPPT";
     case Evt_Can180_Lost:        return "CAN180_LOST";
     case Evt_Can180_Recovered:   return "CAN180_RECOVERED";
     case Evt_Can280_Lost:        return "CAN280_LOST";
@@ -105,6 +114,9 @@ static const char *sd_event_name(e_event_log_t ev)
     case Evt_Driver_DirInvalid:  return "DRV_DIR_INVALID";
     case Evt_Driver_RawErrChg:   return "DRV_ERR_CHG";
     case Evt_Vcu_RelayCmd:       return "VCU_RELAY_CMD";
+    case Evt_System_Boot:        return "SYS_BOOT";
+    case Evt_Net_LinkChg:        return "NET_LINK";
+    case Evt_Queue_Full:         return "QUEUE_FULL";
     default:                  return "UNKNOWN_EVT";
     }
 }
@@ -158,11 +170,6 @@ static void sd_format_coord_1e6(char *out, size_t out_sz, int32_t deg_1e6)
                    (unsigned long)(abs_v % 1000000UL));
 }
 
-static uint32_t sd_q_calc_checksum(const sd_evt_q_hdr_t *h)
-{
-    return h->magic ^ h->write_idx ^ h->read_idx ^ EVT_Q_XOR_SALT;
-}
-
 static bool sd_append_line_to_file(const char *filename, const char *header, const char *line)
 {
     FIL fil;
@@ -204,49 +211,45 @@ static bool sd_append_line_to_file(const char *filename, const char *header, con
     return true;
 }
 
-static void sd_load_or_init_offline_queue_hdr(void)
+/* ====================== Lưu trữ bền vững EVT_Q.BIN cho EventSync ====================== */
+
+static bool sd_evt_is_ready(void *ctx)
 {
-    FIL fil;
-    UINT br = 0u;
-
-    s_q_hdr.magic     = EVT_Q_MAGIC;
-    s_q_hdr.write_idx = 0u;
-    s_q_hdr.read_idx  = 0u;
-    s_q_hdr.checksum  = sd_q_calc_checksum(&s_q_hdr);
-    s_q_hdr_loaded    = 1u;
-
-    if (f_open(&fil, "EVT_Q.BIN", FA_READ) != FR_OK) {
-        return;
-    }
-
-    sd_evt_q_hdr_t tmp;
-    if ((f_read(&fil, &tmp, sizeof(tmp), &br) == FR_OK) && (br == sizeof(tmp))) {
-        if ((tmp.magic == EVT_Q_MAGIC) &&
-            (tmp.checksum == sd_q_calc_checksum(&tmp)) &&
-            (tmp.read_idx <= tmp.write_idx) &&
-            (tmp.write_idx <= EVT_Q_MAX_RECORDS)) {
-            s_q_hdr = tmp;
-        }
-    }
-    (void)f_close(&fil);
+    (void)ctx;
+    return (s_mount_state == SD_LOG_STATE_MOUNTED_OK);
 }
 
-static bool sd_write_offline_event_to_file(const boat_event_log_t *ev)
+static bool sd_evt_read_hdr_slot(void *ctx, uint8_t slot_idx, event_sync_hdr_t *out)
 {
-    if (!s_q_hdr_loaded) {
-        sd_load_or_init_offline_queue_hdr();
+    (void)ctx;
+    if ((out == NULL) || (slot_idx >= EVT_SYNC_HDR_SLOTS) ||
+        (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
     }
 
-    /* Nếu đã sạch hàng đợi cũ thì reset con trỏ về đầu file */
-    if (s_q_hdr.read_idx >= s_q_hdr.write_idx) {
-        s_q_hdr.read_idx  = 0u;
-        s_q_hdr.write_idx = 0u;
+    FIL fil;
+    UINT br = 0u;
+    if (f_open(&fil, "EVT_Q.BIN", FA_READ) != FR_OK) {
+        return false;
     }
 
-    if (s_q_hdr.write_idx >= EVT_Q_MAX_RECORDS) {
-        /* Đầy giới hạn an toàn: quay vòng ghi đè từ đầu để bảo vệ dung lượng thẻ */
-        s_q_hdr.read_idx  = 0u;
-        s_q_hdr.write_idx = 0u;
+    DWORD offset = (DWORD)slot_idx * (DWORD)sizeof(event_sync_hdr_t);
+    bool ok = false;
+    if ((f_lseek(&fil, offset) == FR_OK) &&
+        (f_read(&fil, out, (UINT)sizeof(*out), &br) == FR_OK) &&
+        (br == (UINT)sizeof(*out))) {
+        ok = true;
+    }
+    (void)f_close(&fil);
+    return ok;
+}
+
+static bool sd_evt_write_hdr_slot(void *ctx, uint8_t slot_idx, const event_sync_hdr_t *hdr)
+{
+    (void)ctx;
+    if ((hdr == NULL) || (slot_idx >= EVT_SYNC_HDR_SLOTS) ||
+        (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
     }
 
     FIL fil;
@@ -255,24 +258,10 @@ static bool sd_write_offline_event_to_file(const boat_event_log_t *ev)
         return false;
     }
 
-    DWORD rec_offset = (DWORD)(sizeof(sd_evt_q_hdr_t) + (s_q_hdr.write_idx * sizeof(boat_event_log_t)));
-    if (f_lseek(&fil, rec_offset) != FR_OK) {
-        (void)f_close(&fil);
-        return false;
-    }
-
-    if ((f_write(&fil, ev, sizeof(*ev), &bw) != FR_OK) || (bw != sizeof(*ev))) {
-        (void)f_close(&fil);
-        return false;
-    }
-
-    s_q_hdr.magic = EVT_Q_MAGIC;
-    s_q_hdr.write_idx++;
-    s_q_hdr.checksum = sd_q_calc_checksum(&s_q_hdr);
-
-    if ((f_lseek(&fil, 0u) != FR_OK) ||
-        (f_write(&fil, &s_q_hdr, sizeof(s_q_hdr), &bw) != FR_OK) ||
-        (bw != sizeof(s_q_hdr))) {
+    DWORD offset = (DWORD)slot_idx * (DWORD)sizeof(event_sync_hdr_t);
+    if ((f_lseek(&fil, offset) != FR_OK) ||
+        (f_write(&fil, hdr, (UINT)sizeof(*hdr), &bw) != FR_OK) ||
+        (bw != (UINT)sizeof(*hdr))) {
         (void)f_close(&fil);
         return false;
     }
@@ -285,57 +274,245 @@ static bool sd_write_offline_event_to_file(const boat_event_log_t *ev)
     return true;
 }
 
-static void sd_replay_offline_events_step(void)
+static bool sd_evt_read_record(void *ctx, uint32_t slot_idx, event_sync_record_t *out)
 {
-    if (!s_q_hdr_loaded || (s_q_hdr.read_idx >= s_q_hdr.write_idx)) {
-        return;
-    }
-    if (!IsSimConnectedServer() || IsHaveMsgQueueBoatEventLog()) {
-        return;
+    (void)ctx;
+    if ((out == NULL) || (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
     }
 
     FIL fil;
-    UINT br = 0u, bw = 0u;
-    if (f_open(&fil, "EVT_Q.BIN", FA_READ | FA_WRITE) != FR_OK) {
-        return;
+    UINT br = 0u;
+    if (f_open(&fil, "EVT_Q.BIN", FA_READ) != FR_OK) {
+        return false;
     }
 
-    /* Mỗi lần nạp bù tối đa 4 sự kiện vào queue RAM để MQTT gửi tuần tự có PUBACK */
-    uint8_t pushed = 0u;
-    while ((s_q_hdr.read_idx < s_q_hdr.write_idx) && (pushed < 4u)) {
-        DWORD rec_offset = (DWORD)(sizeof(sd_evt_q_hdr_t) + (s_q_hdr.read_idx * sizeof(boat_event_log_t)));
-        boat_event_log_t ev;
-        if ((f_lseek(&fil, rec_offset) != FR_OK) ||
-            (f_read(&fil, &ev, sizeof(ev), &br) != FR_OK) ||
-            (br != sizeof(ev))) {
-            /* Bản ghi lỗi -> bỏ qua để không kẹt hàng đợi */
-            s_q_hdr.read_idx = s_q_hdr.write_idx;
-            break;
-        }
-
-        if (!BoatEventLog_PushFromOffline(&ev)) {
-            break;
-        }
-        s_q_hdr.read_idx++;
-        pushed++;
-    }
-
-    if (s_q_hdr.read_idx >= s_q_hdr.write_idx) {
-        s_q_hdr.read_idx  = 0u;
-        s_q_hdr.write_idx = 0u;
-    }
-    s_q_hdr.magic    = EVT_Q_MAGIC;
-    s_q_hdr.checksum = sd_q_calc_checksum(&s_q_hdr);
-
-    if (f_lseek(&fil, 0u) == FR_OK) {
-        (void)f_write(&fil, &s_q_hdr, sizeof(s_q_hdr), &bw);
-        if (s_q_hdr.write_idx == 0u) {
-            /* Thu gọn file về đúng 16 byte header khi đã đẩy bù hết sự kiện lên Server */
-            (void)f_lseek(&fil, sizeof(s_q_hdr));
-            (void)f_truncate(&fil);
-        }
+    DWORD offset = EVT_Q_DATA_OFFSET + (DWORD)(slot_idx * (uint32_t)sizeof(event_sync_record_t));
+    bool ok = false;
+    if ((f_lseek(&fil, offset) == FR_OK) &&
+        (f_read(&fil, out, (UINT)sizeof(*out), &br) == FR_OK) &&
+        (br == (UINT)sizeof(*out))) {
+        ok = true;
     }
     (void)f_close(&fil);
+    return ok;
+}
+
+static bool sd_evt_write_record(void *ctx, uint32_t slot_idx, const event_sync_record_t *rec)
+{
+    (void)ctx;
+    if ((rec == NULL) || (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
+    }
+
+    FIL fil;
+    UINT bw = 0u;
+    if (f_open(&fil, "EVT_Q.BIN", FA_OPEN_ALWAYS | FA_WRITE | FA_READ) != FR_OK) {
+        return false;
+    }
+
+    DWORD offset = EVT_Q_DATA_OFFSET + (DWORD)(slot_idx * (uint32_t)sizeof(event_sync_record_t));
+    if ((f_lseek(&fil, offset) != FR_OK) ||
+        (f_write(&fil, rec, (UINT)sizeof(*rec), &bw) != FR_OK) ||
+        (bw != (UINT)sizeof(*rec))) {
+        (void)f_close(&fil);
+        return false;
+    }
+
+    if (f_close(&fil) != FR_OK) {
+        return false;
+    }
+
+    SDCard_NotifyFsWriteOk();
+    return true;
+}
+
+static bool sd_evt_compact_queue(void *ctx)
+{
+    (void)ctx;
+    if (s_mount_state != SD_LOG_STATE_MOUNTED_OK) {
+        return false;
+    }
+
+    FIL fil;
+    if (f_open(&fil, "EVT_Q.BIN", FA_WRITE | FA_READ) != FR_OK) {
+        return false;
+    }
+
+    bool ok = false;
+    if ((f_lseek(&fil, EVT_Q_DATA_OFFSET) == FR_OK) && (f_truncate(&fil) == FR_OK)) {
+        ok = true;
+    }
+    if (f_close(&fil) != FR_OK) {
+        return false;
+    }
+    if (ok) {
+        SDCard_NotifyFsWriteOk();
+    }
+    return ok;
+}
+
+static const event_sync_storage_ops_t s_sd_evt_storage_ops = {
+    .is_ready       = sd_evt_is_ready,
+    .read_hdr_slot  = sd_evt_read_hdr_slot,
+    .write_hdr_slot = sd_evt_write_hdr_slot,
+    .read_record    = sd_evt_read_record,
+    .write_record   = sd_evt_write_record,
+    .compact_queue  = sd_evt_compact_queue,
+    .ctx            = NULL
+};
+
+const event_sync_storage_ops_t *SDLogger_GetEventStorageOps(void)
+{
+    return &s_sd_evt_storage_ops;
+}
+
+/* ====================== Lưu trữ bền vững TEL_Q.BIN (30s/điểm khi mất 4G) ====================== */
+
+static bool sd_tel_read_hdr_slot(void *ctx, uint8_t slot_idx, telem_backfill_hdr_t *out)
+{
+    (void)ctx;
+    if ((out == NULL) || (slot_idx >= EVT_SYNC_HDR_SLOTS) ||
+        (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
+    }
+
+    FIL fil;
+    UINT br = 0u;
+    if (f_open(&fil, "TEL_Q.BIN", FA_READ) != FR_OK) {
+        return false;
+    }
+
+    DWORD offset = (DWORD)slot_idx * (DWORD)sizeof(telem_backfill_hdr_t);
+    bool ok = false;
+    if ((f_lseek(&fil, offset) == FR_OK) &&
+        (f_read(&fil, out, (UINT)sizeof(*out), &br) == FR_OK) &&
+        (br == (UINT)sizeof(*out))) {
+        ok = true;
+    }
+    (void)f_close(&fil);
+    return ok;
+}
+
+static bool sd_tel_write_hdr_slot(void *ctx, uint8_t slot_idx, const telem_backfill_hdr_t *hdr)
+{
+    (void)ctx;
+    if ((hdr == NULL) || (slot_idx >= EVT_SYNC_HDR_SLOTS) ||
+        (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
+    }
+
+    FIL fil;
+    UINT bw = 0u;
+    if (f_open(&fil, "TEL_Q.BIN", FA_OPEN_ALWAYS | FA_WRITE | FA_READ) != FR_OK) {
+        return false;
+    }
+
+    DWORD offset = (DWORD)slot_idx * (DWORD)sizeof(telem_backfill_hdr_t);
+    if ((f_lseek(&fil, offset) != FR_OK) ||
+        (f_write(&fil, hdr, (UINT)sizeof(*hdr), &bw) != FR_OK) ||
+        (bw != (UINT)sizeof(*hdr))) {
+        (void)f_close(&fil);
+        return false;
+    }
+
+    if (f_close(&fil) != FR_OK) {
+        return false;
+    }
+    SDCard_NotifyFsWriteOk();
+    return true;
+}
+
+static bool sd_tel_read_record(void *ctx, uint32_t slot_idx, telem_backfill_record_t *out)
+{
+    (void)ctx;
+    if ((out == NULL) || (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
+    }
+
+    FIL fil;
+    UINT br = 0u;
+    if (f_open(&fil, "TEL_Q.BIN", FA_READ) != FR_OK) {
+        return false;
+    }
+
+    DWORD offset = TEL_Q_DATA_OFFSET + (DWORD)(slot_idx * (uint32_t)sizeof(telem_backfill_record_t));
+    bool ok = false;
+    if ((f_lseek(&fil, offset) == FR_OK) &&
+        (f_read(&fil, out, (UINT)sizeof(*out), &br) == FR_OK) &&
+        (br == (UINT)sizeof(*out))) {
+        ok = true;
+    }
+    (void)f_close(&fil);
+    return ok;
+}
+
+static bool sd_tel_write_record(void *ctx, uint32_t slot_idx, const telem_backfill_record_t *rec)
+{
+    (void)ctx;
+    if ((rec == NULL) || (s_mount_state != SD_LOG_STATE_MOUNTED_OK)) {
+        return false;
+    }
+
+    FIL fil;
+    UINT bw = 0u;
+    if (f_open(&fil, "TEL_Q.BIN", FA_OPEN_ALWAYS | FA_WRITE | FA_READ) != FR_OK) {
+        return false;
+    }
+
+    DWORD offset = TEL_Q_DATA_OFFSET + (DWORD)(slot_idx * (uint32_t)sizeof(telem_backfill_record_t));
+    if ((f_lseek(&fil, offset) != FR_OK) ||
+        (f_write(&fil, rec, (UINT)sizeof(*rec), &bw) != FR_OK) ||
+        (bw != (UINT)sizeof(*rec))) {
+        (void)f_close(&fil);
+        return false;
+    }
+
+    if (f_close(&fil) != FR_OK) {
+        return false;
+    }
+    SDCard_NotifyFsWriteOk();
+    return true;
+}
+
+static bool sd_tel_compact_queue(void *ctx)
+{
+    (void)ctx;
+    if (s_mount_state != SD_LOG_STATE_MOUNTED_OK) {
+        return false;
+    }
+
+    FIL fil;
+    if (f_open(&fil, "TEL_Q.BIN", FA_WRITE | FA_READ) != FR_OK) {
+        return false;
+    }
+
+    bool ok = false;
+    if ((f_lseek(&fil, TEL_Q_DATA_OFFSET) == FR_OK) && (f_truncate(&fil) == FR_OK)) {
+        ok = true;
+    }
+    if (f_close(&fil) != FR_OK) {
+        return false;
+    }
+    if (ok) {
+        SDCard_NotifyFsWriteOk();
+    }
+    return ok;
+}
+
+static const telem_backfill_storage_ops_t s_sd_tel_storage_ops = {
+    .is_ready       = sd_evt_is_ready,
+    .read_hdr_slot  = sd_tel_read_hdr_slot,
+    .write_hdr_slot = sd_tel_write_hdr_slot,
+    .read_record    = sd_tel_read_record,
+    .write_record   = sd_tel_write_record,
+    .compact_queue  = sd_tel_compact_queue,
+    .ctx            = NULL
+};
+
+const telem_backfill_storage_ops_t *SDLogger_GetTelemBackfillStorageOps(void)
+{
+    return &s_sd_tel_storage_ops;
 }
 
 static bool sd_write_periodic_telemetry_row(void)
@@ -392,11 +569,28 @@ static bool sd_write_periodic_telemetry_row(void)
         gear_str = "R";
     }
 
-    char line[256];
+    Can_Slider_Snapshot_t d1_snap;
+    trip_snapshot_t trip_snap;
+    mppt_snapshot_t mppt_snap;
+    Can_Slider_CaptureSnapshot(&d1_snap);
+    TripManager_CaptureSnapshot(&trip_snap);
+    MpptMaster_CaptureSnapshot(&mppt_snap);
+
+    char pv_v_str[12], mppt_v_str[12], mppt_a_str[12];
+    (void)snprintf(pv_v_str, sizeof(pv_v_str), "%u.%u",
+                   (unsigned)(mppt_snap.pv_volt_dV / 10u), (unsigned)(mppt_snap.pv_volt_dV % 10u));
+    (void)snprintf(mppt_v_str, sizeof(mppt_v_str), "%u.%u",
+                   (unsigned)(mppt_snap.chg_volt_dV / 10u), (unsigned)(mppt_snap.chg_volt_dV % 10u));
+    (void)snprintf(mppt_a_str, sizeof(mppt_a_str), "%u.%u",
+                   (unsigned)(mppt_snap.chg_curr_dA / 10u), (unsigned)(mppt_snap.chg_curr_dA % 10u));
+
+    char line[384];
     (void)snprintf(line, sizeof(line),
         "%s,%lu,%s,%s,%s,%u,%u,%u,%d,"
         "%s,%s,%u,%s,%d,%d,0x%06lX,0x%04lX,"
-        "%lu,%lu,%u,%u,%s,%s,%s,%u,%u,%u\r\n",
+        "%lu,%lu,%u,%u,%s,%s,%s,%u,%u,%u,"
+        "%u,%lu,%u,%u,%u,0x%04X,%lu,%lu,%lu,"
+        "%u,%s,%s,%s,%lu,%d,%lu,0x%04X\r\n",
         dt_str,
         (unsigned long)uptime_s,
         sd_vcu_state_name(VCU_StateGet()),
@@ -423,7 +617,24 @@ static bool sd_write_periodic_telemetry_row(void)
         spd_str,
         (unsigned)simCount,
         (unsigned)Sim_SignalQuanlityPercent(),
-        IsSimConnectedServer() ? 1u : 0u);
+        IsSimConnectedServer() ? 1u : 0u,
+        has_real_date ? 1u : 0u,
+        (unsigned long)EventSync_GetBootSessionId(),
+        (unsigned)d1_snap.thr_raw_report,
+        (unsigned)d1_snap.dir_state,
+        (unsigned)d1_snap.brake_state,
+        (unsigned)d1_snap.quality_flags,
+        (unsigned long)trip_snap.trip_id,
+        (unsigned long)trip_snap.dist_m,
+        (unsigned long)EventSync_GetPendingCount(),
+        mppt_snap.online ? 1u : 0u,
+        pv_v_str,
+        mppt_v_str,
+        mppt_a_str,
+        (unsigned long)mppt_snap.power_W,
+        (int)mppt_snap.module_temp_C,
+        (unsigned long)mppt_snap.total_energy_Wh,
+        (unsigned)mppt_snap.status_flags);
 
     return sd_append_line_to_file(filename, k_telem_csv_header, line);
 }
@@ -433,29 +644,34 @@ void SDLogger_Init(void)
     s_mount_state      = SD_LOG_STATE_UNMOUNTED;
     s_mounted_gen      = 0u;
     s_last_telem_tick  = HAL_GetTick();
-    s_last_replay_tick = HAL_GetTick();
     s_mount_retry_tick = 0u;
     s_csv_write_cnt    = 0u;
     s_evt_write_cnt    = 0u;
-    s_q_hdr_loaded     = 0u;
+    s_csv_evt_drop_cnt = 0u;
+    s_boot_csv_logged  = 0u;
     s_csv_evt_head     = 0u;
     s_csv_evt_tail     = 0u;
-    s_off_evt_head     = 0u;
-    s_off_evt_tail     = 0u;
-    memset(&s_q_hdr, 0, sizeof(s_q_hdr));
 }
 
-void SDLogger_EnqueueCsvEvent(e_event_log_t event, uint32_t event_data,
-                              const realtime_t *ts, bool has_real_date)
+void SDLogger_EnqueueCsvEventEx(e_event_log_t event, uint32_t event_data, uint32_t prev_data,
+                                uint8_t source, uint32_t boot_id, uint32_t event_seq,
+                                const realtime_t *ts, bool has_real_date)
 {
     uint8_t next = (uint8_t)((s_csv_evt_head + 1u) % EVT_CSV_RING_SIZE);
     if (next == s_csv_evt_tail) {
-        /* Đầy tạm khi chưa mount xong: bỏ bản ghi cũ nhất để ưu tiên sự kiện mới nhất */
-        s_csv_evt_tail = (uint8_t)((s_csv_evt_tail + 1u) % EVT_CSV_RING_SIZE);
+        /* KHÔNG ghi đè im lặng sự kiện chưa kịp ghi CSV — giữ nguyên bản ghi cũ & tăng bộ đếm mất */
+        if (s_csv_evt_drop_cnt < 0xFFFFu) {
+            s_csv_evt_drop_cnt++;
+        }
+        return;
     }
 
     s_csv_evt_ring[s_csv_evt_head].event         = event;
     s_csv_evt_ring[s_csv_evt_head].event_data    = event_data;
+    s_csv_evt_ring[s_csv_evt_head].prev_data     = prev_data;
+    s_csv_evt_ring[s_csv_evt_head].source        = source;
+    s_csv_evt_ring[s_csv_evt_head].boot_id       = boot_id;
+    s_csv_evt_ring[s_csv_evt_head].event_seq     = event_seq;
     s_csv_evt_ring[s_csv_evt_head].uptime_s      = HAL_GetTick() / 1000u;
     s_csv_evt_ring[s_csv_evt_head].has_real_date = has_real_date ? 1u : 0u;
     if (ts != NULL) {
@@ -466,18 +682,28 @@ void SDLogger_EnqueueCsvEvent(e_event_log_t event, uint32_t event_data,
     s_csv_evt_head = next;
 }
 
+void SDLogger_EnqueueCsvEvent(e_event_log_t event, uint32_t event_data,
+                              const realtime_t *ts, bool has_real_date)
+{
+    SDLogger_EnqueueCsvEventEx(event, event_data, 0u, (uint8_t)EVT_SRC_CAN_DIAG,
+                               EventSync_GetBootSessionId(), 0u, ts, has_real_date);
+}
+
 bool SDLogger_EnqueueOfflineMqttEvent(const boat_event_log_t *ev)
 {
     if (ev == NULL) {
         return false;
     }
-    uint8_t next = (uint8_t)((s_off_evt_head + 1u) % EVT_OFFLINE_RING_SIZE);
-    if (next == s_off_evt_tail) {
-        s_off_evt_tail = (uint8_t)((s_off_evt_tail + 1u) % EVT_OFFLINE_RING_SIZE);
-    }
-    s_off_evt_ring[s_off_evt_head] = *ev;
-    s_off_evt_head = next;
-    return true;
+    realtime_t ts;
+    ts.sec    = ev->date_time[0];
+    ts.minute = ev->date_time[1];
+    ts.hour   = ev->date_time[2];
+    ts.day    = ev->date_time[3];
+    ts.month  = ev->date_time[4];
+    ts.year   = ev->date_time[5];
+    return EventSync_Enqueue((uint8_t)ev->event, ev->event_data, 0u, EVT_SRC_VCU,
+                             &ts, ValidTime(&ts) != 0u, HAL_GetTick() / 1000u,
+                             false, NULL);
 }
 
 void SDLogger_GetDiag(sd_logger_diag_t *out)
@@ -486,12 +712,7 @@ void SDLogger_GetDiag(sd_logger_diag_t *out)
         return;
     }
 
-    uint32_t file_pending = 0u;
-    if (s_q_hdr_loaded && (s_q_hdr.write_idx > s_q_hdr.read_idx)) {
-        file_pending = s_q_hdr.write_idx - s_q_hdr.read_idx;
-    }
-    uint8_t ram_pending = (uint8_t)((s_off_evt_head + EVT_OFFLINE_RING_SIZE - s_off_evt_tail) % EVT_OFFLINE_RING_SIZE);
-    uint32_t total_pending = file_pending + ram_pending;
+    uint32_t total_pending = EventSync_GetPendingCount();
     if (total_pending > 0xFFFFu) {
         total_pending = 0xFFFFu;
     }
@@ -660,13 +881,25 @@ void SDLogger_Task(void)
 {
     const uint32_t now = HAL_GetTick();
 
+    /* Khi đang mất kết nối 4G MQTT: lấy mẫu 1 khung 350B mỗi 30 giây vào bộ đệm TEL_Q.BIN */
+    if (!IsSimConnectedServer() && TelemBackfill_ShouldSampleOffline(now)) {
+        uint8_t frame350[TEL_SYNC_FRAME_SIZE];
+        realtime_t rts;
+        bool has_real_time = Boat_GetEffectiveTime(&rts);
+        if (Boat_Frame_Ping_Complete(frame350, sizeof(frame350)) == TEL_SYNC_FRAME_SIZE) {
+            (void)TelemBackfill_EnqueueFrame(frame350, TEL_SYNC_FRAME_SIZE,
+                                             has_real_time, (gpsData.state == 3u), now);
+        }
+    }
+
     /* Nếu thẻ đang bận chạy lệnh test hoặc chưa cắm thẻ -> ngắt trạng thái mount an toàn */
     if (!SDCard_IsReadyForFs()) {
         if (s_mount_state == SD_LOG_STATE_MOUNTED_OK) {
             (void)f_mount(NULL, "", 0);
+            EventSync_OnStorageUnmounted();
+            TelemBackfill_OnStorageUnmounted();
         }
-        s_mount_state  = SD_LOG_STATE_UNMOUNTED;
-        s_q_hdr_loaded = 0u;
+        s_mount_state = SD_LOG_STATE_UNMOUNTED;
         return;
     }
 
@@ -683,28 +916,54 @@ void SDLogger_Task(void)
             s_mount_state     = SD_LOG_STATE_MOUNTED_OK;
             s_mounted_gen     = cur_gen;
             s_last_telem_tick = now - SD_LOGGER_TELEMETRY_PERIOD_MS; /* Ghi dòng đầu ngay sau khi mount */
-            sd_load_or_init_offline_queue_hdr();
+            EventSync_OnStorageMounted(now);
+            TelemBackfill_OnStorageMounted(now);
+            if (!s_boot_csv_logged) {
+                realtime_t bts;
+                bool has_date = Boat_GetEffectiveTime(&bts);
+                s_boot_csv_logged = 1u;
+                SDLogger_EnqueueCsvEventEx(Evt_System_Boot,
+                                           (uint32_t)EventSync_GetResetReason(),
+                                           0u,
+                                           (uint8_t)EVT_SRC_SYSTEM,
+                                           EventSync_GetBootSessionId(),
+                                           0u,
+                                           &bts,
+                                           has_date);
+            }
             SDCard_NotifyFsWriteOk();
         } else {
             s_mount_state = SD_LOG_STATE_FS_ERROR;
             s_mounted_gen = cur_gen;
+            EventSync_OnStorageUnmounted();
+            TelemBackfill_OnStorageUnmounted();
             return;
         }
     }
 
-    /* Ưu tiên 1: Ghi tức thời 1 sự kiện/lỗi đang chờ trong RAM ra EVENTS.CSV */
+    /* Ưu tiên 1: Hàng đợi sự kiện bền vững EVT_Q.BIN (commit A/B header / flush sự kiện mới / prefetch head) */
+    if (EventSync_ServiceStorage(now)) {
+        return; /* Mỗi nhịp vòng lặp tối đa 1 thao tác SD để không chặn CAN/Modbus/WDT */
+    }
+
+    /* Ưu tiên 2: Ghi tức thời 1 sự kiện/lỗi đang chờ trong RAM ra EVENTS.CSV (lịch sử hậu kiểm độc lập) */
     if (s_csv_evt_tail != s_csv_evt_head) {
         sd_csv_evt_item_t item = s_csv_evt_ring[s_csv_evt_tail];
         char dt_str[24];
-        char line[128];
+        char line[192];
         sd_format_datetime(dt_str, sizeof(dt_str), &item.ts,
                            item.has_real_date != 0u, item.uptime_s);
         (void)snprintf(line, sizeof(line),
-                       "%s,%lu,%u,%s,%lu,0x%08lX\r\n",
+                       "%s,%lu,%lu,%lu,%u,%s,%u,%s,0x%08lX,%lu,0x%08lX\r\n",
                        dt_str,
                        (unsigned long)item.uptime_s,
+                       (unsigned long)item.boot_id,
+                       (unsigned long)item.event_seq,
+                       item.has_real_date ? 1u : 0u,
+                       sd_event_source_name(item.source),
                        (unsigned)item.event,
                        sd_event_name(item.event),
+                       (unsigned long)item.prev_data,
                        (unsigned long)item.event_data,
                        (unsigned long)item.event_data);
 
@@ -716,35 +975,25 @@ void SDLogger_Task(void)
         } else {
             s_mount_state      = SD_LOG_STATE_FS_ERROR;
             s_mount_retry_tick = now;
-        }
-        return; /* Mỗi nhịp vòng lặp chỉ thực hiện 1 thao tác file để giữ thời gian thực */
-    }
-
-    /* Ưu tiên 2: Lưu đệm 1 sự kiện offline vào EVT_Q.BIN nếu có */
-    if (s_off_evt_tail != s_off_evt_head) {
-        boat_event_log_t ev = s_off_evt_ring[s_off_evt_tail];
-        /* Nếu vừa có mạng lại ngay trước khi kịp ghi xuống thẻ và queue RAM còn chỗ -> đẩy thẳng luôn */
-        if (IsSimConnectedServer() && BoatEventLog_PushFromOffline(&ev)) {
-            s_off_evt_tail = (uint8_t)((s_off_evt_tail + 1u) % EVT_OFFLINE_RING_SIZE);
-            return;
-        }
-        if (sd_write_offline_event_to_file(&ev)) {
-            s_off_evt_tail = (uint8_t)((s_off_evt_tail + 1u) % EVT_OFFLINE_RING_SIZE);
-        } else {
-            s_mount_state      = SD_LOG_STATE_FS_ERROR;
-            s_mount_retry_tick = now;
+            EventSync_OnStorageUnmounted();
+            TelemBackfill_OnStorageUnmounted();
         }
         return;
     }
 
-    /* Ưu tiên 2.5: Phục hồi / lưu checkpoint / lưu lịch sử chuyến đi (tối đa 1 thao tác file/nhịp) */
+    /* Ưu tiên 3: Phục hồi / lưu checkpoint / lưu lịch sử chuyến đi (tối đa 1 thao tác file/nhịp) */
     s_trip_io_done = 0u;
     TripManager_ServiceStorage(now);
     if (s_trip_io_done != 0u) {
         return;
     }
 
-    /* Ưu tiên 3: Ghi định kỳ mỗi 5 giây toàn bộ thông số vận hành vào DYYMMDD.CSV */
+    /* Ưu tiên 3.5: Hàng đợi quỹ đạo bù 30s TEL_Q.BIN (luôn đứng sau EVT_Q.BIN & EVENTS.CSV) */
+    if (TelemBackfill_ServiceStorage(now)) {
+        return;
+    }
+
+    /* Ưu tiên 4: Ghi định kỳ mỗi 5 giây toàn bộ thông số vận hành vào DYYMMDD.CSV */
     if ((now - s_last_telem_tick) >= SD_LOGGER_TELEMETRY_PERIOD_MS) {
         s_last_telem_tick = now;
         if (sd_write_periodic_telemetry_row()) {
@@ -754,13 +1003,9 @@ void SDLogger_Task(void)
         } else {
             s_mount_state      = SD_LOG_STATE_FS_ERROR;
             s_mount_retry_tick = now;
+            EventSync_OnStorageUnmounted();
+            TelemBackfill_OnStorageUnmounted();
         }
         return;
-    }
-
-    /* Ưu tiên 4: Khi đã kết nối 4G MQTT ổn định, đẩy bù các sự kiện lưu trong EVT_Q.BIN lên Server */
-    if ((now - s_last_replay_tick) >= EVT_Q_REPLAY_POLL_MS) {
-        s_last_replay_tick = now;
-        sd_replay_offline_events_step();
     }
 }

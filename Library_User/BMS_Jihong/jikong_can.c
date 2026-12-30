@@ -130,14 +130,22 @@ void BMS_Jikong_Process(BMS_Jikong_t *bms, CAN_RxHeaderTypeDef *hdr, uint8_t *d)
 		/* ----------------------------------------------------------
 		* 6.1 BATT_ST1 - Trạng thái điện áp, dòng, SOC (ID: 0x02F4)
 		* ---------------------------------------------------------- */
-		case ID_BATT_ST1:
+		case ID_BATT_ST1: {
 			// Điện áp tổng (0.1 V / bit)
 			bms->batt1.voltage_V = GET_U16_LE(&d[0]) * 0.1f;
-			// Dòng tổng (0.1 A / bit, offset -400)
-			bms->batt1.current_A = GET_U16_LE(&d[2]) * 0.1f - 400.0f;
+			// Dòng tổng (0.1 A / bit):
+			// - Firmware BMS PKG thực tế đặt mốc 0 A tại raw = 400 (raw 0..2500 -> -40.0A..+210.0A)
+			// - Chuẩn Jikong mở rộng đặt mốc 0 A tại raw = 4000 (raw > 2500 -> -149.9A..+1000A)
+			uint16_t cur_raw = GET_U16_LE(&d[2]);
+			if (cur_raw <= 2500u) {
+				bms->batt1.current_A = ((int32_t)cur_raw - 400) * 0.1f;
+			} else {
+				bms->batt1.current_A = ((int32_t)cur_raw - 4000) * 0.1f;
+			}
 			// SOC
 			bms->batt1.soc_percent = d[4];
 			break;
+		}
 
 		/* ----------------------------------------------------------
 		* 6.2 CELL_VOLT - Cell cao nhất và thấp nhất (ID: 0x04F4)
@@ -293,8 +301,19 @@ void BMS_Jikong_Process(BMS_Jikong_t *bms, CAN_RxHeaderTypeDef *hdr, uint8_t *d)
 			uint8_t frame_no = (id - ID_CELLVOL_BASE) >> 16;  // Mỗi frame cách nhau 0x010000
 			for (int i = 0; i < 4; i++) {
 				uint8_t cell_idx = frame_no * 4 + i;          // Số cell tuyệt đối
-				if (cell_idx < 25)
-					bms->cellArray.cell_mV[cell_idx] = GET_U16_LE(&d[i * 2]); // Điện áp mV
+				if (cell_idx < 25) {
+					uint16_t mv = GET_U16_LE(&d[i * 2]);      // Điện áp mV
+					/* Khắc phục lỗi firmware BMS làm rớt byte cao (vd Cell 18: 0x00FD thay vì 0x0CFD)
+					 * CHỈ khi khung 0x04F4 xác nhận toàn pack bình thường (min_cell_mV >= 2000 mV) */
+					if ((mv > 0u) && (mv < 500u) && (bms->cellVolt.min_cell_mV >= 2000u)) {
+						uint16_t repaired = (uint16_t)((bms->cellVolt.min_cell_mV & 0xFF00u) | (mv & 0x00FFu));
+						if ((repaired + 100u >= bms->cellVolt.min_cell_mV) &&
+						    (repaired <= (uint16_t)(bms->cellVolt.max_cell_mV + 100u))) {
+							mv = repaired;
+						}
+					}
+					bms->cellArray.cell_mV[cell_idx] = mv;
+				}
 			}
 			uint8_t cell_count = 0;
 			for (int i = 0; i < 25; i++)

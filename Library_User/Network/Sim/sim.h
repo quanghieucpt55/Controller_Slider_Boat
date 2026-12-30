@@ -35,6 +35,7 @@ typedef enum
 {
     SIM_MESSAGE_TYPE_PING=0,
     SIM_MESSAGE_TYPE_EVENT=1,
+    SIM_MESSAGE_TYPE_BACKUP=2,
 } e_sim_messageType_t;
 
 void Sim_Work(void);
