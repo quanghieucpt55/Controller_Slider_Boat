@@ -37,6 +37,16 @@ static void VCU_UpdatePowerRelays(void);
 static void VCU_OnEnterState(vcu_state_t state);
 static void VCU_TransitionTo(vcu_state_t state);
 
+/* Các lỗi bảo vệ CHỈ khóa nhánh SẠC của BMS (theo khuyến cáo NSX pin):
+ * - Cell quá áp (bit4), Tổng áp pack cao (bit5), Quá nhiệt sạc (bit8), Nhiệt độ sạc thấp (bit9).
+ * BMS đã tự ngắt MOS sạc (N-); VCU vẫn cho phép đóng contactor và xả động cơ bình thường
+ * để điện áp/trạng thái pin hồi về an toàn, đồng thời vẫn gửi cảnh báo lên HMI/MQTT. */
+#define BMS_ERR_DISCHARGE_ALLOWED_MASK \
+	((1u << 4) | /* cell_overvolt */ \
+	 (1u << 5) | /* pack_overvolt */ \
+	 (1u << 8) | /* chg_temp_high */ \
+	 (1u << 9))  /* chg_temp_low  */
+
 /* Ngưỡng nhận biết "đang đạp ga" theo raw */
 #define ACCEL_RAW_ACTIVE_THRESHOLD   (1u)
 #define DRIVER_CAN_LOST_TIMEOUT_MS   (2000u)
@@ -503,15 +513,24 @@ static void VCU_UpdateInputs(void) {
 	}
 
 	BMS_Jikong_Service();
-	if (memcmp(&bms.bmsErrInfo, &(BMS_BmsErrInfo_t){0}, sizeof(BMS_BmsErrInfo_t)) == 0) {
-		vcu_ctx.inputs.bms_critical_error = false;
-		if (bms.batt1.voltage_V > 0 && memcmp(&bms.almInfo, &(BMS_AlmInfo_t){0}, sizeof(BMS_AlmInfo_t)) == 0) {
-			vcu_ctx.inputs.bms_ok = true;
+	{
+		const uint32_t bms_blocking_err_mask = (bms.bmsErrInfo.raw & ~BMS_ERR_DISCHARGE_ALLOWED_MASK);
+		const uint32_t bms_charge_only_err_mask = (bms.bmsErrInfo.raw & BMS_ERR_DISCHARGE_ALLOWED_MASK);
+
+		vcu_ctx.inputs.charger_error = (bms_charge_only_err_mask != 0u);
+		if (bms_blocking_err_mask == 0u) {
+			vcu_ctx.inputs.bms_critical_error = false;
+			if ((bms.batt1.voltage_V > 0.0f) &&
+				(bms_charge_only_err_mask == 0u) &&
+				(memcmp(&bms.almInfo, &(BMS_AlmInfo_t){0}, sizeof(BMS_AlmInfo_t)) == 0)) {
+				vcu_ctx.inputs.bms_ok = true;
+			} else {
+				vcu_ctx.inputs.bms_ok = false;
+			}
 		} else {
+			vcu_ctx.inputs.bms_critical_error = true;
 			vcu_ctx.inputs.bms_ok = false;
 		}
-	} else {
-		vcu_ctx.inputs.bms_critical_error = true;
 	}
 
 	// Override 4 lỗi nhiệt/điện áp theo ngưỡng trung tâm (không lấy các bit error 4 loại này từ controller).

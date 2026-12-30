@@ -282,7 +282,7 @@ static void Modbus_MapInputRegs(void)
     inputReg[ADR_INPUT_SIGNAL_QUALITY] = (uint16_t)Sim_SignalQuanlityPercent();
 
     uint16_t bms_status = 0;
-    if (bms.almInfo.raw != 0) bms_status = 1;
+    if (bms.almInfo.raw != 0 || (bms.bmsErrInfo.raw != 0 && !vcu_ctx.bms_critical_error)) bms_status = 1;
     if (vcu_ctx.bms_critical_error && bms.bmsErrInfo.raw != 0) bms_status = 2;
     inputReg[ADR_INPUT_BMS_STATUS] = bms_status;
 
